@@ -138,7 +138,7 @@ litgpt/life_events/
     datamodule.py        # LifeEventsDataModule: prepare_data / split by individual / dataloaders
   delphi/                # everything specific to Delphi
     data.py              # DelphiLifeEvents: <no_event> insertion, windowing, shift, tie-mask collate
-    model.py             # Delphi(GPT): age encoding + token dropout, optional calendar encoding
+    model.py             # Delphi(GPT): age encoding + token dropout, optional calendar encoding + time RoPE
     mask.py              # build_tie_mask, last_visible_index
     loss.py              # competing-risks likelihood (loss_ce + loss_dt)
     generate.py          # generate_trajectories
@@ -150,7 +150,7 @@ Training: `litgpt pretrain delphi-2m --data DelphiLifeEvents --data.event_paths 
 
 ### Adding an architecture
 
-1. Subclass `litgpt.model.GPT`. Override `embed(idx, **inputs)` to change the input embedding, and the static methods `model_inputs(batch)`, `compute_loss(logits, batch, config)` and `example_batch(...)` to define what the model reads from a batch and which loss it trains under.
+1. Subclass `litgpt.model.GPT`. Override `embed(idx, **inputs)` to change the input embedding, `rope(T, input_pos, **inputs)` to rotate queries and keys by something other than the token index, and the static methods `model_inputs(batch)`, `compute_loss(logits, batch, config)` and `example_batch(...)` to define what the model reads from a batch and which loss it trains under.
 2. Register it in `litgpt.model._MODEL_CLASSES`, or set `model_class_name` to its dotted import path.
 3. Subclass `LifeEventsDataModule`: set `specials` (reserved tokens, padding first) and implement `make_dataset(store, indices, train)` and `collate_fn()`. Batches are dicts of `(B, T)` tensors (and `(B, 1, T, T)` masks). They must already be shifted, with the targets under `labels`.
 4. If the model only works on one time axis, restrict `time_origins` (Delphi sets `("birth",)`); the base class rejects any other.
@@ -203,9 +203,9 @@ since_2000 = store.times_from(i, age, "2000-01-01")
 
 Build such a cache with `time_origin="birth"`: that is the only origin that records each individual's birthdate, so it is the only one from which every other axis is reachable. The dataset then puts both arrays in the batch under whatever names its model reads. Delphi's calendar encoding, below, works like this: its batches carry each person's `birthdate` (their time offset), and the model dates every token at `birthdate + age`.
 
-### Calendar time
+### Calendar time and the time between events
 
-Delphi only encodes each event's age. An optional extension, off in `delphi-2m`, also encodes its calendar date:
+Delphi only encodes each event's age. Two optional extensions, both off in `delphi-2m`, give the model more temporal information:
 
 ```yaml
 model_config:
@@ -213,11 +213,20 @@ model_config:
   # annually (the school year, tax returns), and the year itself, for period effects.
   calendar_encoding: true
   calendar_harmonics: 12     # harmonics of the yearly cycle: ~2-week resolution
+  # Attention that depends on the time between two events, e.g. "8 years since
+  # school_start", by rotating queries and keys by age instead of by index.
+  time_rope: true
+  rotary_percentage: 1.0     # share of each head's dimensions to rotate; must give an even number
+  time_rope_min_period: 0.25 # years: the fastest rotation
+  time_rope_max_period: 200.0
 ```
 
-`calendar_encoding` adds a second sinusoidal encoding to the input embedding, next to the age encoding. It has `calendar_harmonics` harmonics of the year and sinusoids of the calendar year at the age encoding's frequencies. Age alone carries neither, because a given age falls in a different season and year for every birthdate. The static tokens are dated at birth, so they also tell the model the person's birth cohort and birth season. Generation needs the birthdates (`generate_trajectories(..., birthdate=...)`); `litgpt generate` passes them. Old checkpoints load unchanged, because the setting defaults to off.
+- **`calendar_encoding`** adds a second sinusoidal encoding to the input embedding, next to the age encoding. It has `calendar_harmonics` harmonics of the year and sinusoids of the calendar year at the age encoding's frequencies. Age alone carries neither, because a given age falls in a different season and year for every birthdate. The static tokens are dated at birth, so they also tell the model the person's birth cohort and birth season. Generation needs the birthdates (`generate_trajectories(..., birthdate=...)`); `litgpt generate` passes them.
+- **`time_rope`** is RoPE with the age in place of the token index. The attention score between two events then depends exactly on the time between them, in every head and layer, instead of only as far as the model learns to subtract two absolute age encodings. The absolute age stays in the embedding. The periods are spaced geometrically between the minimum and the maximum. Keep the maximum at about twice the longest interval to tell apart, because a rotation starts coming back after half a period. It adds no weights, and like index RoPE it keeps KV-cached sampling exact.
 
-**What the encoding cannot do on its own.** Delphi's likelihood holds the event rates constant from one token to the next, so the wait after each token is exponential. The encoding changes what the rates are *at* each token: after a `school_end` dated in July, `university_start` can become likely within weeks. But it cannot shape the timing *between* two tokens. Only `<no_event>` tokens let the rates change in an event-free stretch, and with `no_event_rate: 5.0` that happens once every five years. That is too coarse to time an event within the year from a token months earlier: from a token in March, the model can make `school_start` likely, but not likely in September in particular. A denser grid lets the rates change more often, e.g. every three months with `no_event_rate: 0.25`. It costs one token per step of the grid, so a fixed `block_size` then covers a shorter window of each life. A sharply peaked waiting time without that cost would need a waiting-time distribution other than the exponential, which changes both the loss and the sampler.
+Old checkpoints load unchanged: both settings default to off, and `time_rope` adds no weights at all.
+
+**What the encodings cannot do on their own.** Delphi's likelihood holds the event rates constant from one token to the next, so the wait after each token is exponential. The encodings change what the rates are *at* each token: after a `school_end` dated in July, `university_start` can become likely within weeks. But they cannot shape the timing *between* two tokens. Only `<no_event>` tokens let the rates change in an event-free stretch, and with `no_event_rate: 5.0` that happens once every five years. That is too coarse to say that `school_end` comes 8 years after `school_start`, give or take a few months. A denser grid, e.g. `no_event_rate: 1.0`, lets the rates change every year. It costs about one token per year of observed life, so a fixed `block_size` then covers a shorter window of each life. A sharply peaked waiting time without that cost would need a waiting-time distribution other than the exponential, which changes both the loss and the sampler.
 
 ### Using NOTES attributes (**experimental; will likely be changed soon**)
 

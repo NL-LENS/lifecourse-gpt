@@ -203,7 +203,7 @@ def test_samples_carry_the_birthdate(tmp_path, dataset):
     "extensions",
     [
         pytest.param({}, id="delphi"),
-        pytest.param(dict(calendar_encoding=True), id="calendar"),
+        pytest.param(dict(calendar_encoding=True, time_rope=True, rotary_percentage=1.0), id="calendar-time-rope"),
     ],
 )
 def test_end_to_end_through_delphi_and_the_waiting_time_loss(tmp_path, dataset, extensions):
@@ -225,9 +225,8 @@ def test_end_to_end_through_delphi_and_the_waiting_time_loss(tmp_path, dataset, 
         n_layer=1,
         n_head=2,
         n_embd=8,
-        rotary_percentage=0.0,
         t_min=0.0,
-        **extensions,
+        **{"rotary_percentage": 0.0, **extensions},
     )
     model = Delphi(config)
     model.apply(model._init_weights)

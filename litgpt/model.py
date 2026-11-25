@@ -89,7 +89,7 @@ class GPT(nn.Module):
         input_pos_maxp1: int | None = None,
         lm_head_chunk_size: int = 0,
         attn_mask: torch.Tensor | None = None,
-        **embed_kwargs: torch.Tensor,
+        **inputs: torch.Tensor,
     ) -> torch.Tensor | list[torch.Tensor]:
         """
         If `input_pos` is provided, the KV cache uses K and V vectors for
@@ -118,9 +118,9 @@ class GPT(nn.Module):
                 encode the causal structure itself; see for example
                 `litgpt.life_events.delphi.model.build_tie_mask`. Only supported
                 without `input_pos`, i.e. outside of KV cache use.
-            embed_kwargs: Optional. Extra inputs forwarded to `embed`,
-                for subclasses whose input embedding needs more than token ids
-                (e.g. the age of each event). The base class accepts none.
+            inputs: Optional. Extra inputs forwarded to both `embed` and `rope`,
+                for subclasses that need more than token ids (e.g. the age of
+                each event). The base class accepts none.
 
         Returns:
             Logit outputs, shape `(B, T, config.padded_vocab_size)`. If
@@ -148,11 +148,6 @@ class GPT(nn.Module):
                 raise ValueError(f"input_pos must have 1 or 2 dimensions, input_pos.shape = {input_pos.shape}")
             if input_pos.shape[-1] != T:
                 raise ValueError(f"input_pos.shape[-1] = {input_pos.shape[-1]} != {T} = idx.shape[1], must be the same")
-            cos = batched_index_select(self.cos, 0, input_pos)
-            sin = batched_index_select(self.sin, 0, input_pos)
-            if input_pos.dim() == 1:
-                cos = cos.unsqueeze(0)
-                sin = sin.unsqueeze(0)
             if self.mask_cache is None:
                 raise TypeError("You need to call `gpt.set_kv_cache()`")
             mask = batched_index_select(self.mask_cache, 2, input_pos)
@@ -166,14 +161,11 @@ class GPT(nn.Module):
                     raise ValueError(f"Positions in 'input_pos' must be in [0,{self.max_seq_length})")
                 mask = mask[..., :input_pos_maxp1]
         else:
-            # unsqueeze to have a batch dimension
-            cos = self.cos[:T].unsqueeze(0)
-            sin = self.sin[:T].unsqueeze(0)
-            # `cos`, `sin` have shape (1, T, config.rope_n_elem)
             mask = attn_mask  # `None` defaults to causal mask
             input_pos_maxp1 = None
 
-        x = self.embed(idx, **embed_kwargs)  # (B, T, n_embd)
+        cos, sin = self.rope(T, input_pos, **inputs)
+        x = self.embed(idx, **inputs)  # (B, T, n_embd)
 
         for block_idx, block in enumerate(self.transformer.h):
             if self.config.rope_indices is not None:
@@ -209,6 +201,27 @@ class GPT(nn.Module):
         if self.config.scale_embeddings:
             x = x * torch.tensor(self.config.n_embd**0.5, dtype=x.dtype)
         return x
+
+    def rope(
+        self, T: int, input_pos: torch.Tensor | None = None, **inputs: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """RoPE cosines and sines of the `T` tokens being forwarded.
+
+        Each has shape `(B, T, rope_n_elem)`, or `(1, T, rope_n_elem)` when all rows share
+        them. Here they are looked up by each token's position, `input_pos` or `arange(T)`.
+        This is the hook for architectures whose tokens are placed by something other than
+        their index, such as the age of an event: a subclass overrides it, and receives the
+        same extra `inputs` as `embed`, which the base class ignores here.
+        """
+        if input_pos is None:
+            # unsqueeze to have a batch dimension
+            return self.cos[:T].unsqueeze(0), self.sin[:T].unsqueeze(0)
+        cos = batched_index_select(self.cos, 0, input_pos)
+        sin = batched_index_select(self.sin, 0, input_pos)
+        if input_pos.dim() == 1:
+            cos = cos.unsqueeze(0)
+            sin = sin.unsqueeze(0)
+        return cos, sin
 
     # The three methods below are the contract `litgpt.pretrain` trains against. They are
     # static so that the training loop can call them on the class `model_class(config)`

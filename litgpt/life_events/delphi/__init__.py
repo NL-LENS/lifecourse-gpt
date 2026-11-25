@@ -11,7 +11,7 @@ from litgpt.life_events.delphi.data import DelphiDataset, DelphiLifeEvents, delp
 from litgpt.life_events.delphi.generate import generate_trajectories
 from litgpt.life_events.delphi.loss import chunked_cross_entropy_exp_waiting_time
 from litgpt.life_events.delphi.mask import build_tie_mask, last_visible_index
-from litgpt.life_events.delphi.model import AgeEncoding, CalendarEncoding, Delphi
+from litgpt.life_events.delphi.model import AgeEncoding, CalendarEncoding, Delphi, time_rope_cache
 
 __all__ = [
     "AgeEncoding",
@@ -24,4 +24,5 @@ __all__ = [
     "delphi_collate_fn",
     "generate_trajectories",
     "last_visible_index",
+    "time_rope_cache",
 ]
