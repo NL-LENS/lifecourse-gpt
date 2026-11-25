@@ -116,6 +116,8 @@ idx = torch.tensor([vocab.encode(["birth", "school_start"])])
 age = torch.tensor([[0, 2200]])  # in days, as the model was trained
 events, ages = generate_trajectories(
     model, idx, age, max_new_tokens=10, termination_tokens=vocab.encode(["death"]),
+    # Only read by a model with `calendar_encoding`: days since 1970-01-01, one per row.
+    birthdate=torch.tensor([10957]),  # 2000-01-01
     # `<no_event>` is a real outcome the model was trained on, so it gets sampled too.
     # Add it here to draw only actual events: ignore_tokens=(vocab.pad_id, 1).
 )
@@ -136,7 +138,7 @@ litgpt/life_events/
     datamodule.py        # LifeEventsDataModule: prepare_data / split by individual / dataloaders
   delphi/                # everything specific to Delphi
     data.py              # DelphiLifeEvents: <no_event> insertion, windowing, shift, tie-mask collate
-    model.py             # Delphi(GPT): age encoding + token dropout
+    model.py             # Delphi(GPT): age encoding + token dropout, optional calendar encoding
     mask.py              # build_tie_mask, last_visible_index
     loss.py              # competing-risks likelihood (loss_ce + loss_dt)
     generate.py          # generate_trajectories
@@ -199,7 +201,23 @@ calendar = store.times_from(i, age, "epoch")        # days since 1970-01-01
 since_2000 = store.times_from(i, age, "2000-01-01")
 ```
 
-Build such a cache with `time_origin="birth"`: that is the only origin that records each individual's birthdate, so it is the only one from which every other axis is reachable. The dataset then puts both arrays in the batch under whatever names its model reads.
+Build such a cache with `time_origin="birth"`: that is the only origin that records each individual's birthdate, so it is the only one from which every other axis is reachable. The dataset then puts both arrays in the batch under whatever names its model reads. Delphi's calendar encoding, below, works like this: its batches carry each person's `birthdate` (their time offset), and the model dates every token at `birthdate + age`.
+
+### Calendar time
+
+Delphi only encodes each event's age. An optional extension, off in `delphi-2m`, also encodes its calendar date:
+
+```yaml
+model_config:
+  # The calendar date of each event: the time of year, for events that recur
+  # annually (the school year, tax returns), and the year itself, for period effects.
+  calendar_encoding: true
+  calendar_harmonics: 12     # harmonics of the yearly cycle: ~2-week resolution
+```
+
+`calendar_encoding` adds a second sinusoidal encoding to the input embedding, next to the age encoding. It has `calendar_harmonics` harmonics of the year and sinusoids of the calendar year at the age encoding's frequencies. Age alone carries neither, because a given age falls in a different season and year for every birthdate. The static tokens are dated at birth, so they also tell the model the person's birth cohort and birth season. Generation needs the birthdates (`generate_trajectories(..., birthdate=...)`); `litgpt generate` passes them. Old checkpoints load unchanged, because the setting defaults to off.
+
+**What the encoding cannot do on its own.** Delphi's likelihood holds the event rates constant from one token to the next, so the wait after each token is exponential. The encoding changes what the rates are *at* each token: after a `school_end` dated in July, `university_start` can become likely within weeks. But it cannot shape the timing *between* two tokens. Only `<no_event>` tokens let the rates change in an event-free stretch, and with `no_event_rate: 5.0` that happens once every five years. That is too coarse to time an event within the year from a token months earlier: from a token in March, the model can make `school_start` likely, but not likely in September in particular. A denser grid lets the rates change more often, e.g. every three months with `no_event_rate: 0.25`. It costs one token per step of the grid, so a fixed `block_size` then covers a shorter window of each life. A sharply peaked waiting time without that cost would need a waiting-time distribution other than the exponential, which changes both the loss and the sampler.
 
 ### Using NOTES attributes (**experimental; will likely be changed soon**)
 

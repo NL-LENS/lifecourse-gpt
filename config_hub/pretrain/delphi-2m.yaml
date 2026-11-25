@@ -30,12 +30,17 @@ model_config:
   # cannot fit an event's index in the sequence instead of the age it happened at.
   rotary_percentage: 0.0
   # Unit ages are encoded in: days, weeks, months or years. The shortest cycle the age
-  # encoding can resolve is about 2*pi of these, so use months or finer for seasonality.
+  # encoding can resolve is about 2*pi of these. Calendar seasons are not a cycle of age;
+  # see `calendar_encoding` for those.
   age_unit: years
   # Floor on the expected waiting time, in days. 0.0 disables it.
   t_min: 0.0
   # Dropout over whole event embeddings, applied before the age encoding is added.
   token_dropout: 0.0
+  # Beyond Delphi, and off here so this stays its architecture. Set it to true to also encode
+  # each event's calendar date (birthdate + age): the time of year, for events that recur
+  # annually, and the year itself, for period effects.
+  calendar_encoding: false
 
 out_dir: out/pretrain/delphi-2m
 

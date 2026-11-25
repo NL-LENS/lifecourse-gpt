@@ -137,6 +137,10 @@ class DelphiDataset(Dataset):
     aligned with `input_ids`, as floats or int64 depending on their type. Delphi itself
     ignores them.
 
+    Every sample also carries the person's `birthdate`, a scalar in days since
+    1970-01-01. With `calendar_encoding` on, the model dates each token at
+    `birthdate + age`.
+
     Args:
         store: The prepared cache.
         indices: Which persons in `store` belong to this split.
@@ -261,6 +265,8 @@ class DelphiDataset(Dataset):
             "labels": torch.from_numpy(labels),
             "age": torch.from_numpy(ages[:-1]),
             "targets_age": torch.from_numpy(ages[1:]),
+            # On the age axis, a person's time offset is their birthdate.
+            "birthdate": torch.tensor(int(self.store.time_offsets[person]), dtype=torch.int64),
             **{name: torch.from_numpy(array[:-1]) for name, array in features.items()},
         }
 
@@ -302,6 +308,9 @@ def delphi_collate_fn(
         "age": pad("age", PAD_AGE),
         "targets_age": pad("targets_age", PAD_AGE),
     }
+    if "birthdate" in samples[0]:
+        # One per sequence, so there is nothing to pad.
+        batch["birthdate"] = torch.stack([sample["birthdate"] for sample in samples])
     for name, fill in (feature_fills or {}).items():
         batch[name] = pad(name, fill)
     # `<no_event>` is an ordinary token id, so positions whose target is one stay True
@@ -322,8 +331,9 @@ class DelphiLifeEvents(LifeEventsDataModule):
     Delphi's `<no_event>` token and the tie mask, and opens every sequence with the
     person's `static_fields` tokens at age 0, which are never predicted.
 
-    Batches are dicts of `(B, T)` tensors, plus a `(B, 1, T, T)` mask:
+    Batches are dicts of `(B, T)` tensors, plus a `(B,)` birthdate and a `(B, 1, T, T)` mask:
         `input_ids`, `age`      -> `Delphi.forward(idx=..., age=...)`
+        `birthdate`             -> `Delphi.forward(birthdate=...)`, days since 1970-01-01
         `labels`, `targets_age` -> the cross-entropy target and its age
         `pad_mask`              -> `True` at positions in the loss: real tokens whose
                                    target is not padding or a static token

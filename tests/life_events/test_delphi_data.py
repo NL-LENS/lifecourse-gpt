@@ -38,11 +38,12 @@ def test_reserves_pad_and_no_event(tmp_path, dataset):
 def test_batch_contract(tmp_path, dataset):
     data = prepared(tmp_path, dataset)
     batch = next(iter(data.train_dataloader()))
-    assert set(batch) == {"input_ids", "labels", "age", "targets_age", "pad_mask", "attn_mask"}
+    assert set(batch) == {"input_ids", "labels", "age", "targets_age", "birthdate", "pad_mask", "attn_mask"}
     b, t = batch["input_ids"].shape
     assert t == data.max_seq_length  # pad_to_max_seq_length keeps `T` stable for torch.compile
     for key in ("labels", "age", "targets_age"):
         assert batch[key].shape == (b, t) and batch[key].dtype == torch.int64
+    assert batch["birthdate"].shape == (b,) and batch["birthdate"].dtype == torch.int64
     assert batch["pad_mask"].shape == (b, t) and batch["pad_mask"].dtype == torch.bool
     assert batch["attn_mask"].shape == (b, 1, t, t) and batch["attn_mask"].dtype == torch.bool
 
@@ -188,7 +189,24 @@ def test_note_features_travel_with_their_events(tmp_path, dataset):
     assert padding.any() and (batch["note_weight"][padding] == -1.0).all() and (batch["note_a"][padding] == 7).all()
 
 
-def test_end_to_end_through_delphi_and_the_waiting_time_loss(tmp_path, dataset):
+def test_samples_carry_the_birthdate(tmp_path, dataset):
+    """In days since 1970-01-01, which is what `calendar_encoding` adds the ages to."""
+    data = prepared(tmp_path, dataset)
+    store = data.train_dataset.store
+    for dataset_ in (data.train_dataset, data.val_dataset):
+        for k, person in enumerate(dataset_.indices):
+            expected = np.datetime64(helpers.BIRTHDATES[store.ids[person]], "D").astype(np.int64)
+            assert dataset_[k]["birthdate"].item() == expected
+
+
+@pytest.mark.parametrize(
+    "extensions",
+    [
+        pytest.param({}, id="delphi"),
+        pytest.param(dict(calendar_encoding=True), id="calendar"),
+    ],
+)
+def test_end_to_end_through_delphi_and_the_waiting_time_loss(tmp_path, dataset, extensions):
     """The batch layout is only correct if `Delphi` and the real loss accept it unchanged."""
     from litgpt.config import Config
     from litgpt.life_events.delphi.model import Delphi
@@ -209,20 +227,24 @@ def test_end_to_end_through_delphi_and_the_waiting_time_loss(tmp_path, dataset):
         n_embd=8,
         rotary_percentage=0.0,
         t_min=0.0,
+        **extensions,
     )
     model = Delphi(config)
     model.apply(model._init_weights)
 
     unpacked = _unpack_batch(batch, model.max_seq_length)
     assert unpacked["note_weight"].dtype == torch.float32
+    assert unpacked["birthdate"].shape == batch["input_ids"].shape[:1]
     losses = forward_loss(model, unpacked)
     assert set(losses) == {"loss", "loss_ce", "loss_dt"}
     assert all(torch.isfinite(value) for value in losses.values())
     assert torch.allclose(losses["loss"], losses["loss_ce"] + losses["loss_dt"])
 
     losses["loss"].backward()
-    grads = [p.grad for p in model.parameters() if p.grad is not None]
-    assert grads and all(torch.isfinite(g).all() for g in grads)
+    grads = {name: p.grad for name, p in model.named_parameters() if p.grad is not None}
+    assert grads and all(torch.isfinite(g).all() for g in grads.values())
+    if extensions:
+        assert grads["transformer.wce.linear.weight"].abs().sum() > 0
 
 
 def test_pretrain_refuses_a_model_that_cannot_read_the_batches(tmp_path, dataset):
