@@ -4,6 +4,7 @@
 """Delphi's model, tie mask and likelihood, and the hooks it plugs into."""
 
 import math
+import warnings
 
 import numpy as np
 import pytest
@@ -20,15 +21,16 @@ from litgpt.life_events.delphi.model import (
     CalendarEncoding,
     Delphi,
     time_of_year,
+    time_rope_cache,
 )
-from litgpt.model import GPT, batched_index_select, model_class
+from litgpt.model import GPT, apply_rope, batched_index_select, build_rope_cache, model_class
 from litgpt.pretrain import _unpack_batch, forward_loss
 
-EXTENSIONS = dict(calendar_encoding=True)
-"""The optional extensions beyond Delphi."""
+EXTENSIONS = dict(calendar_encoding=True, time_rope=True, rotary_percentage=1.0)
+"""Both optional extensions beyond Delphi, on a `_config` whose head has 4 dimensions."""
 
 WITH_EXTENSIONS = pytest.mark.parametrize(
-    "extensions", [pytest.param({}, id="delphi"), pytest.param(EXTENSIONS, id="calendar")]
+    "extensions", [pytest.param({}, id="delphi"), pytest.param(EXTENSIONS, id="calendar-time-rope")]
 )
 
 
@@ -218,8 +220,9 @@ def test_generate_trajectories():
 
 @WITH_EXTENSIONS
 def test_kv_cache_matches_full_forward(extensions):
-    # Ages enter only through the input embedding, so an event's keys and values never
-    # change once appended and the cache must reproduce a full re-run of the sequence.
+    # Ages enter through the input embedding and, with `time_rope`, the rotation of a
+    # token's own key, so an event's keys and values never change once appended and the
+    # cache must reproduce a full re-run of the sequence.
     torch.manual_seed(0)
     model = Delphi(_config(block_size=16, **extensions)).eval()
     model.apply(model._init_weights)
@@ -512,9 +515,64 @@ def test_calendar_encoding_needs_a_harmonic():
         Delphi(_config(calendar_encoding=True, calendar_harmonics=0))
 
 
+def test_time_rope_scores_depend_only_on_the_time_between_events():
+    torch.manual_seed(0)
+    q, k = torch.randn(2, 1, 2, 5, 8).unbind(0)  # (B, n_head, T, rope_n_elem)
+    age = torch.tensor([[0, 400, 2_920, 10_000, 25_000], [100, 500, 3_020, 10_100, 25_100]])
+
+    def scores(age):
+        cos, sin = time_rope_cache(age, n_elem=8, min_period=0.25, max_period=200.0)
+        return apply_rope(q, cos, sin) @ apply_rope(k, cos, sin).transpose(-1, -2)
+
+    # The second row is the first one, 100 days later: the same gaps between events.
+    same_gaps = scores(age)
+    torch.testing.assert_close(same_gaps[0], same_gaps[1], atol=1e-3, rtol=1e-4)
+    stretched = scores(age * torch.tensor([[1], [2]]))
+    assert (stretched[0] - stretched[1]).abs().max() > 0.1
+
+
+def test_time_rope_is_laid_out_like_index_rope():
+    """At integer ages and with the matching periods, it is litgpt's RoPE cache exactly."""
+    n_elem, base = 4, 10_000
+    # Index RoPE turns by 1 and by base**-0.5 radians per position.
+    periods = [2 * math.pi / theta / 365.25 for theta in (1.0, base**-0.5)]
+    cos, sin = time_rope_cache(torch.arange(12)[None], n_elem, *periods)
+    expected_cos, expected_sin = build_rope_cache(12, n_elem, base=base)
+    torch.testing.assert_close(cos[0], expected_cos)
+    torch.testing.assert_close(sin[0], expected_sin)
+
+
+def test_time_rope_replaces_index_rope():
+    torch.manual_seed(0)
+    model = Delphi(_config(time_rope=True, rotary_percentage=1.0)).eval()
+    model.apply(model._init_weights)
+    idx = torch.tensor([[2, 3, 4, 5]])
+    age = torch.tensor([[0, 100, 3_000, 9_000]])
+    cos, sin = model.rope(4, age=age)
+    assert cos.shape == sin.shape == (1, 4, 4)
+    # Index RoPE would be identical for both rows, rotating by position.
+    assert not torch.allclose(model(idx, age=age), model(idx, age=age * 2))
+    # Without ages, the identity rotation: no timing at all.
+    cos, sin = model.rope(4)
+    assert (cos == 1).all() and (sin == 0).all()
+
+
+def test_time_rope_validates_its_settings():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # The index-RoPE warning does not apply to it.
+        Delphi(_config(time_rope=True, rotary_percentage=0.5))
+    with pytest.raises(ValueError, match="positive even number"):
+        Delphi(_config(time_rope=True, rotary_percentage=0.0))
+    with pytest.raises(ValueError, match="positive even number"):
+        Delphi(_config(time_rope=True, rotary_percentage=0.25))
+    with pytest.raises(ValueError, match="time_rope_min_period"):
+        Delphi(_config(**EXTENSIONS, time_rope_min_period=10.0, time_rope_max_period=1.0))
+
+
 def test_calendar_encoding_adds_only_its_projection():
-    """Old Delphi checkpoints keep loading."""
+    """Old Delphi checkpoints keep loading; time RoPE has no weights at all."""
     delphi = set(Delphi(_config()).state_dict())
+    assert set(Delphi(_config(time_rope=True, rotary_percentage=1.0)).state_dict()) == delphi
     assert set(Delphi(_config(calendar_encoding=True)).state_dict()) - delphi == {"transformer.wce.linear.weight"}
 
 

@@ -7,8 +7,10 @@ sinusoidal encoding of each event's age and a dropout over whole event embedding
 and trains under the competing-risks likelihood in `loss.py` instead of plain cross
 entropy. Everything else (blocks, attention, head) is the stock GPT.
 
-An optional extension goes beyond Delphi, off by default: `CalendarEncoding` adds each
-event's calendar date to the input embedding (`config.calendar_encoding`).
+Two optional extensions go beyond Delphi, both off by default. `CalendarEncoding` adds
+each event's calendar date to the input embedding (`config.calendar_encoding`), and
+`time_rope_cache` makes attention depend on the time between two events
+(`config.time_rope`).
 """
 
 import math
@@ -28,6 +30,7 @@ __all__ = [
     "CalendarEncoding",
     "Delphi",
     "time_of_year",
+    "time_rope_cache",
 ]
 
 AGE_UNIT_DAYS = {"days": 1.0, "weeks": 7.0, "months": 365.25 / 12, "years": 365.25}
@@ -133,6 +136,43 @@ class CalendarEncoding(nn.Module):
         return self.linear(y.to(self.linear.weight.dtype))
 
 
+def time_rope_cache(
+    age: torch.Tensor, n_elem: int, min_period: float, max_period: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """RoPE cosines and sines that rotate every token by its age, not its index.
+
+    RoPE turns each pair of query and key dimensions by an angle proportional to the
+    token's coordinate, so that their dot product sees only the *difference* between the
+    two coordinates. With the age in place of the index, the attention score between a
+    query and a key is a function of the time between the two events, whatever ages
+    they happened at: the time since starting school, since the last move, since the
+    birth of a child. The absolute age is still in the embedding, through `AgeEncoding`.
+
+    The rotation of a token depends on its own age only, so keys can be cached during
+    generation exactly as with index RoPE.
+
+    Args:
+        age: Age of each token in days, shape `(B, T)`.
+        n_elem: Dimensions to rotate per head, `config.rope_n_elem`. Positive and even.
+        min_period: Period of the fastest rotation, in years.
+        max_period: Period of the slowest rotation, in years. With `n_elem == 2` there is
+            only one rotation, and it has `min_period`.
+
+    Returns:
+        `(cos, sin)`, each shape `(B, T, n_elem)`, laid out as `build_rope_cache` lays out
+        its position cache, so `apply_rope` takes them unchanged.
+    """
+    n_freq = n_elem // 2
+    # Geometric like the frequencies of index RoPE, but pinned to two periods that mean
+    # something on a lifetime's scale instead of following from a base.
+    exponent = torch.arange(n_freq, device=age.device, dtype=torch.float32) / max(n_freq - 1, 1)
+    period_days = min_period * (max_period / min_period) ** exponent * AGE_UNIT_DAYS["years"]
+    # In float32 even under bf16: ages run into the tens of thousands of days.
+    angles = age.to(torch.float32).unsqueeze(-1) * (2 * math.pi / period_days)
+    angles = torch.cat([angles, angles], dim=-1)
+    return torch.cos(angles), torch.sin(angles)
+
+
 class Delphi(GPT):
     """Age-conditioned GPT over event tokens.
 
@@ -143,11 +183,24 @@ class Delphi(GPT):
 
     def __init__(self, config: Config) -> None:
         super().__init__(config)
-        if config.rotary_percentage > 0:
+        if config.time_rope:
+            if config.rope_n_elem < 2 or config.rope_n_elem % 2:
+                raise ValueError(
+                    f"time_rope rotates int(rotary_percentage * head_size) = {config.rope_n_elem} dimensions of "
+                    f"each head, which must be a positive even number. Set rotary_percentage accordingly "
+                    f"(head_size={config.head_size})."
+                )
+            if not 0 < config.time_rope_min_period <= config.time_rope_max_period:
+                raise ValueError(
+                    "time_rope needs 0 < time_rope_min_period <= time_rope_max_period, got "
+                    f"{config.time_rope_min_period} and {config.time_rope_max_period}"
+                )
+        elif config.rotary_percentage > 0:
             warnings.warn(
                 f"{type(self).__name__} is configured with rotary_percentage={config.rotary_percentage}. "
                 "The age encoding is meant to be the only ordering signal; with RoPE on as well, the model "
-                "can fit the index of an event in the sequence instead of its age."
+                "can fit the index of an event in the sequence instead of its age. Set time_rope=True to "
+                "rotate by age instead."
             )
         self.transformer.wae = AgeEncoding(config)
         if config.calendar_encoding:
@@ -185,6 +238,24 @@ class Delphi(GPT):
                     )
                 x = x + self.transformer.wce(birthdate.unsqueeze(-1) + age)
         return x
+
+    def rope(
+        self,
+        T: int,
+        input_pos: torch.Tensor | None = None,
+        age: torch.Tensor | None = None,
+        birthdate: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Rotates by age with `config.time_rope`, by position otherwise. See `GPT.rope`."""
+        if not self.config.time_rope:
+            return super().rope(T, input_pos)
+        if age is None:
+            # No timing at all, as in `embed`: the identity rotation.
+            ones = self.cos.new_ones(1, T, self.config.rope_n_elem)
+            return ones, torch.zeros_like(ones)
+        return time_rope_cache(
+            age, self.config.rope_n_elem, self.config.time_rope_min_period, self.config.time_rope_max_period
+        )
 
     @staticmethod
     def model_inputs(batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:

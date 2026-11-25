@@ -41,6 +41,10 @@ model_config:
   # each event's calendar date (birthdate + age): the time of year, for events that recur
   # annually, and the year itself, for period effects.
   calendar_encoding: false
+  # Beyond Delphi, and off here so this stays its architecture. Set it to true, together with
+  # `rotary_percentage: 1.0`, to make attention depend on the time between two events
+  # (e.g. "8 years since school_start") by rotating queries and keys by age.
+  time_rope: false
 
 out_dir: out/pretrain/delphi-2m
 

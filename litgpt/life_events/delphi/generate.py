@@ -59,11 +59,12 @@ def generate_trajectories(
     and never add to the total rate. They may still appear in the prompt.
 
     Past events are served from a KV cache, so each step only runs the newly sampled
-    event through the model. That is exact: ages enter only through the input embedding,
-    so the keys and values of an event never change once it has been appended, and the
-    plain causal mask of the cache is the right one because tie masking is deliberately
-    absent here. The tie mask hides a token's own target, and at sampling time there is
-    no target to leak. Any cache already set on `model` is cleared on the way out.
+    event through the model. That is exact: ages enter through the input embedding and,
+    with `time_rope`, through the rotation of each token's own query and key, so the keys
+    and values of an event never change once it has been appended. The plain causal mask
+    of the cache is the right one because tie masking is deliberately absent here. The
+    tie mask hides a token's own target, and at sampling time there is no target to
+    leak. Any cache already set on `model` is cleared on the way out.
 
     Prompts are right-padded, as `delphi_collate_fn` builds them, and every trajectory
     continues from its own last real event. Each row writes new events at its own cache
