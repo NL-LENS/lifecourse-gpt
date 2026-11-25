@@ -471,8 +471,9 @@ def _unpack_batch(batch: torch.Tensor | dict[str, torch.Tensor], max_seq_length:
     shift happens here. A `DataModule` that emits dicts has already shifted its samples
     (the life-event modules must, since every token's target carries its own age), so
     they are only cut to `max_seq_length`: `(B, T)` tensors along the sequence axis and
-    `(B, 1, T, T)` attention masks along both. `labels` is renamed to `targets`, the name
-    `compute_loss` reads for text as well.
+    `(B, 1, T, T)` attention masks along both. `(B,)` tensors hold one value per
+    sequence, such as a birthdate, and have no sequence axis to cut. `labels` is renamed
+    to `targets`, the name `compute_loss` reads for text as well.
     """
     if not isinstance(batch, dict):
         return {
@@ -482,7 +483,10 @@ def _unpack_batch(batch: torch.Tensor | dict[str, torch.Tensor], max_seq_length:
 
     unpacked = {}
     for key, value in batch.items():
-        value = value[..., :max_seq_length, :max_seq_length] if value.dim() == 4 else value[:, :max_seq_length]
+        if value.dim() == 4:
+            value = value[..., :max_seq_length, :max_seq_length]
+        elif value.dim() > 1:
+            value = value[:, :max_seq_length]
         if not value.is_floating_point() and value.dtype != torch.bool:
             value = value.long()
         unpacked["targets" if key == "labels" else key] = value.contiguous()

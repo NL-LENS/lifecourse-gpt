@@ -6,6 +6,9 @@ license. Relative to `litgpt.model.GPT` it adds two things to the input embeddin
 sinusoidal encoding of each event's age and a dropout over whole event embeddings --
 and trains under the competing-risks likelihood in `loss.py` instead of plain cross
 entropy. Everything else (blocks, attention, head) is the stock GPT.
+
+An optional extension goes beyond Delphi, off by default: `CalendarEncoding` adds each
+event's calendar date to the input embedding (`config.calendar_encoding`).
 """
 
 import math
@@ -18,10 +21,22 @@ from litgpt.config import Config
 from litgpt.life_events.delphi.loss import chunked_cross_entropy_exp_waiting_time
 from litgpt.model import GPT
 
-__all__ = ["AGE_UNIT_DAYS", "AgeEncoding", "Delphi"]
+__all__ = [
+    "AGE_UNIT_DAYS",
+    "DAYS_PER_CALENDAR_YEAR",
+    "AgeEncoding",
+    "CalendarEncoding",
+    "Delphi",
+    "time_of_year",
+]
 
 AGE_UNIT_DAYS = {"days": 1.0, "weeks": 7.0, "months": 365.25 / 12, "years": 365.25}
 """Length in days of each unit `config.age_unit` can name."""
+
+DAYS_PER_CALENDAR_YEAR = 365.2425
+"""Mean length of a Gregorian year: its 400-year cycle is exactly 146,097 days. Counted in
+these from 1970-01-01, New Year's Day of every year falls within 1.2 days of a whole
+number, which is what lets `time_of_year` work on day counts alone, without a calendar."""
 
 
 # Adapted from https://github.com/gerstung-lab/Delphi/blob/main/model.py#L119 under the MIT License
@@ -55,6 +70,69 @@ class AgeEncoding(nn.Module):
         return self.linear(y)  # batch size, sequence length, embed_dim
 
 
+def time_of_year(date: torch.Tensor) -> torch.Tensor:
+    """How far into its year each date falls, as a fraction in `[0, 1)`.
+
+    Args:
+        date: Calendar dates, in days since 1970-01-01. Any integer or float dtype.
+
+    Returns:
+        Float32 fractions, about `0` at New Year. Times `DAYS_PER_CALENDAR_YEAR`, they are
+        within 1.2 days of the true day of the year, for any date: counting in mean
+        Gregorian years absorbs the leap days, and only the wobble of where they fall
+        remains, which repeats every 400 years.
+    """
+    # Float32 holds a day count exactly up to 2**24 days, about 46,000 years.
+    return torch.remainder(date.to(torch.float32), DAYS_PER_CALENDAR_YEAR) / DAYS_PER_CALENDAR_YEAR
+
+
+class CalendarEncoding(nn.Module):
+    """Encodes the calendar date of each token: the time of year, and the year itself.
+
+    The age encoding says how old a person is when an event happens, but not when it
+    happens. Whatever recurs on the calendar -- the school year, annual tax returns -- or
+    changes with it -- an education reform, a recession -- is spread over every age, one
+    birthdate at a time. This encoding gives the model the date directly, in two parts
+    whose sinusoids are mixed by one linear map, as in `AgeEncoding`:
+
+    - Harmonics `k = 1 .. config.calendar_harmonics` of the yearly cycle, `sin` and `cos` of
+      `2 * pi * k * time_of_year(date)`. Dates a year apart encode alike.
+    - Sinusoids of the calendar year at `AgeEncoding`'s frequencies, measured in years since
+      1970: a smooth, non-repeating trend over the decades the data covers.
+
+    The frequencies are recomputed in every forward rather than stored, so the module has
+    no state besides its weights and moves to the meta device along with them.
+    """
+
+    def __init__(self, config: Config):
+        super().__init__()
+        if config.calendar_harmonics < 1:
+            raise ValueError(f"calendar_harmonics must be at least 1, got {config.calendar_harmonics}")
+        self.harmonics = config.calendar_harmonics
+        self.n_trend = config.n_embd // 2
+        self.base = config.age_base
+        self.linear = nn.Linear(2 * self.harmonics + 2 * self.n_trend, config.n_embd, bias=False)
+
+    def forward(self, date: torch.Tensor) -> torch.Tensor:
+        """
+        Args:
+            date: Calendar date of each token, in days since 1970-01-01, shape `(B, T)`.
+
+        Returns:
+            The encoding, shape `(B, T, n_embd)`.
+        """
+        k = torch.arange(1, self.harmonics + 1, device=date.device, dtype=torch.float32)
+        season = 2 * math.pi * time_of_year(date).unsqueeze(-1) * k
+        n = 2 * self.n_trend
+        div_term = torch.exp(
+            torch.arange(0, n, 2, device=date.device, dtype=torch.float32) * (-math.log(self.base) / n)
+        )
+        trend = (date.to(torch.float32) / DAYS_PER_CALENDAR_YEAR).unsqueeze(-1) * div_term
+        y = torch.cat([torch.sin(season), torch.cos(season), torch.sin(trend), torch.cos(trend)], dim=-1)
+        # The phases need float32, the projection takes whatever its weights are in.
+        return self.linear(y.to(self.linear.weight.dtype))
+
+
 class Delphi(GPT):
     """Age-conditioned GPT over event tokens.
 
@@ -72,15 +150,22 @@ class Delphi(GPT):
                 "can fit the index of an event in the sequence instead of its age."
             )
         self.transformer.wae = AgeEncoding(config)
+        if config.calendar_encoding:
+            self.transformer.wce = CalendarEncoding(config)
         self.transformer.token_drop = nn.Dropout(config.token_dropout)
 
-    def embed(self, idx: torch.Tensor, age: torch.Tensor | None = None) -> torch.Tensor:
-        """Token embeddings plus the encoding of each token's age.
+    def embed(
+        self, idx: torch.Tensor, age: torch.Tensor | None = None, birthdate: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Token embeddings plus the encoding of each token's age, and of its date.
 
         Args:
             idx: Token indices, shape `(B, T)`.
             age: Optional. Age of each token in integer days, shape `(B, T)`. Without it
                 the model sees no timing at all, which is only useful for debugging.
+            birthdate: Each sequence's birthdate in days since 1970-01-01, shape `(B,)`.
+                Required with `config.calendar_encoding`, which dates every token at
+                `birthdate + age`; ignored otherwise.
         """
         if age is not None and idx.shape != age.shape:
             raise ValueError(f"Token idx and age must have equal shape, but have {idx.shape} != {age.shape}")
@@ -91,11 +176,24 @@ class Delphi(GPT):
         if age is not None:
             # We need shape (B, T, 1) here for broadcasting in the encoding
             x = x + self.transformer.wae(age.unsqueeze(-1))
+            if self.config.calendar_encoding:
+                if birthdate is None or birthdate.shape != idx.shape[:1]:
+                    raise ValueError(
+                        f"calendar_encoding needs the birthdate of each of the {idx.size(0)} sequences, shape "
+                        f"({idx.size(0)},), to date their events; got "
+                        f"{None if birthdate is None else tuple(birthdate.shape)}"
+                    )
+                x = x + self.transformer.wce(birthdate.unsqueeze(-1) + age)
         return x
 
     @staticmethod
     def model_inputs(batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        return {"idx": batch["input_ids"], "age": batch["age"], "attn_mask": batch.get("attn_mask")}
+        return {
+            "idx": batch["input_ids"],
+            "age": batch["age"],
+            "birthdate": batch.get("birthdate"),
+            "attn_mask": batch.get("attn_mask"),
+        }
 
     @staticmethod
     def compute_loss(
@@ -131,6 +229,7 @@ class Delphi(GPT):
             "targets": x,
             "age": age,
             "targets_age": age,
+            "birthdate": torch.zeros(batch_size, dtype=torch.int64),
             "pad_mask": torch.ones_like(x, dtype=torch.bool),
             "attn_mask": torch.ones(batch_size, 1, seq_length, seq_length, dtype=torch.bool),
         }

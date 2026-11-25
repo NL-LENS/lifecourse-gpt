@@ -118,7 +118,7 @@ class GPT(nn.Module):
                 encode the causal structure itself; see for example
                 `litgpt.life_events.delphi.model.build_tie_mask`. Only supported
                 without `input_pos`, i.e. outside of KV cache use.
-            embed_kwargs: Optional. Extra per-token inputs forwarded to `embed`,
+            embed_kwargs: Optional. Extra inputs forwarded to `embed`,
                 for subclasses whose input embedding needs more than token ids
                 (e.g. the age of each event). The base class accepts none.
 

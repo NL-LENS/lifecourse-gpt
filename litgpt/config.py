@@ -123,8 +123,10 @@ class Config:
     # Unit the age is measured in before it is encoded: "days", "weeks", "months" or
     # "years". The fastest sinusoid has a period of 2*pi units and the slowest one of
     # 2*pi*age_base units, so the unit sets the shortest cycle the encoding can resolve:
-    # about 6.3 years with "years", too slow for anything seasonal, and about 6.3 months
-    # with "months". Ages always arrive in days; only the encoding's scale changes.
+    # about 6.3 years with "years", and about 6.3 months with "months". Ages always arrive
+    # in days; only the encoding's scale changes. A finer unit resolves sub-year patterns
+    # in *age*, not the calendar season, which falls at a different age for every
+    # birthdate: that is what `calendar_encoding` is for.
     age_unit: Literal["days", "weeks", "months", "years"] = "years"
     # Time-to-event loss: floor on the expected waiting time, in the same unit as `age`
     # (days). Caps the implied event rate at `1 / t_min`, so that tied or same-day events
@@ -135,6 +137,19 @@ class Config:
     # Distinct from the residual dropout: it drops whole event embeddings while leaving
     # the age signal intact, so the model cannot lean on any single event.
     token_dropout: float = 0.0
+    # Calendar time encoding: adds an encoding of each token's calendar date, which is the
+    # person's birthdate plus the token's age, to the input embedding next to the age
+    # encoding. It has two parts. `calendar_harmonics` harmonics of the yearly cycle cover
+    # events that recur at the same time every year (the school year, tax returns).
+    # Sinusoids of the calendar year itself, at the age encoding's frequencies, cover
+    # period effects (reforms, recessions). Age alone can express neither, because a given
+    # age falls in a different season and year for every birthdate. Needs each sequence's
+    # `birthdate`, which `DelphiLifeEvents` batches carry. See `CalendarEncoding`.
+    calendar_encoding: bool = False
+    # Harmonics of the yearly cycle in the calendar encoding. Harmonic `k` has a period of
+    # a year / k, so the encoding can place a day of the year to within about
+    # a year / (2 * calendar_harmonics): two weeks with 12.
+    calendar_harmonics: int = 12
     # Number of leading vocabulary entries that can be targets, i.e. possible outcomes of
     # the time-to-event process. Only their logits enter the total event rate, in the loss
     # and when sampling; the rest -- static person-level tokens, which the data module
@@ -313,6 +328,8 @@ configs = [
         age_unit="years",
         t_min=0.0,
         token_dropout=0.0,
+        # An extension beyond Delphi, see `Config`.
+        calendar_encoding=False,
     ),
 ]
 
