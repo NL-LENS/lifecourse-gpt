@@ -96,6 +96,14 @@ right when the rule determines every occurrence given what the model sees. For e
 qualifies, income that starts with a first job does not. Changing `scheduled_events` requires
 rebuilding the cache.
 
+A sequence longer than the context (`max_seq_length` events, less the static tokens) is cut into
+windows, each a training item of its own (`data.init_args.select: tile`, the default). Every epoch
+then holds every interval of every sequence exactly once, and where a window starts never depends on
+where its sequence ends. Validation is always tiled. Delphi's own `select: random`, one random
+window per person, is still available but biased: a window always ends before its sequence does,
+so the model learns that the first positions of a context are never followed by the end of a
+sequence.
+
 To sample trajectories from a trained checkpoint:
 
 ```bash

@@ -291,8 +291,11 @@ class LifeEventsDataModule(DataModule):
         self.train_dataset = self.make_dataset(self._store, train_idx, train=True)
         self.val_dataset = self.make_dataset(self._store, val_idx, train=False)
 
+        # A dataset may cut a sequence into several items, see `DelphiDataset`'s `select`.
+        items = (len(self.train_dataset), len(self.val_dataset))
+        windows = f" in {items[0]:,} / {items[1]:,} windows" if items != (len(train_idx), len(val_idx)) else ""
         print(
-            f"{self.cache_dir}: {len(self.train_dataset):,} train / {len(self.val_dataset):,} val sequences, "
+            f"{self.cache_dir}: {len(train_idx):,} train / {len(val_idx):,} val sequences{windows}, "
             f"vocab_size={self.vocab.vocab_size}"
         )
 

@@ -59,6 +59,9 @@ data:
     # Delphi's no-event tokens: one every `no_event_rate` years of the observed window.
     no_event_mode: regular
     no_event_rate: 5.0
+    # Sequences longer than the context are cut into windows, each interval in exactly one
+    # per epoch. Delphi's `random`, one window per person, underweights deaths at old age.
+    select: tile
     num_workers: 2
     # Attributes read out of NOTES and carried into the batch as `note_<name>`. Delphi
     # ignores them; uncomment to give a new architecture something to consume.

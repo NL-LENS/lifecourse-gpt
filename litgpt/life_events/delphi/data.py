@@ -51,6 +51,9 @@ PAD_AGE = -1
 `build_tie_mask` drops padded keys via `pad_mask`; the negative value only keeps it
 from silently colliding with a genuine age of 0 if `pad_mask` is ever left out."""
 
+SELECTS = ("tile", "random", "left", "right")
+"""How `DelphiDataset` windows a sequence longer than `max_seq_length + 1`, see there."""
+
 
 def no_event_ages(
     mode: Literal["regular", "random"], rate: float, end_of_observation: int, rng: np.random.Generator
@@ -113,7 +116,7 @@ def insert_no_events(
 class DelphiDataset(Dataset):
     """Delphi-specific life-course event dataset.
 
-    One person per item: inserts no-event tokens, windows, and shifts.
+    One window of one person per item: inserts no-event tokens, windows, and shifts.
 
     The store's time axis is read as age in days, which is what `<no_event>` insertion
     assumes: the 100-year horizon is a lifetime, not an interval of calendar time. The
@@ -124,6 +127,27 @@ class DelphiDataset(Dataset):
     off the real events *before* anything is inserted, no-event tokens are drawn over a
     100-year horizon and truncated at it, everything is merged and re-sorted by age, and
     only then is a window taken and the causal shift applied.
+
+    A sequence longer than `max_seq_length + 1` is windowed according to `select`:
+
+    - `"tile"` (default) cuts it into consecutive windows that share their boundary event,
+      one item each, so that an epoch contains every interval of every sequence exactly
+      once and the loss is the full-data likelihood. Where a window starts never depends
+      on where the sequence ends, see `_tile`: the first window holds a random number of
+      intervals, drawn once per person, and every later window a full `max_seq_length`
+      (less the static tokens). So even a sequence that would fit is usually cut in two.
+      The number of windows is fixed per person, from the longest the sequence can get
+      with its no-event tokens. When no-event tokens collide with events, or random ones
+      fall short of that, the last windows are left empty; each is then a single padding
+      position, which adds nothing to the loss.
+    - `"random"` takes one window per person, at a random position, as Delphi does.
+      This is biased. A window placed among the positions where it fits always ends
+      before the sequence does, so its last positions rarely see the sequence end, and
+      the intervals at the ends of a long sequence are in fewer windows than those in the
+      middle. Events that end long sequences, such as deaths at old age, are
+      underweighted.
+    - `"left"` takes the first window and drops the rest. `"right"` takes the last, which
+      is biased the other way: its last position always predicts the sequence's end.
 
     Static person-level tokens, if the cache has any, are prepended only after all of
     this, at age 0, so that no window can cut them off. They are inputs only: their own
@@ -149,7 +173,8 @@ class DelphiDataset(Dataset):
         max_seq_length: Length of `input_ids`. `-1` keeps the whole sequence.
         no_event_mode: `"none"`, `"regular"` (a fixed grid) or `"random"` (uniform ages).
         no_event_rate: Years between no-event tokens, Delphi's `no_event_token_rate`.
-        select: Which window of a too-long sequence to take, Delphi's `select`.
+        select: How to window a too-long sequence: `"tile"`, `"random"`, `"left"` or
+            `"right"`, see above.
         seed: Base entropy for the per-sample RNG.
         resample: Draw fresh no-event tokens every epoch. Off for validation, so the
             metric is comparable across evaluations.
@@ -166,7 +191,7 @@ class DelphiDataset(Dataset):
         *,
         no_event_mode: str = "regular",
         no_event_rate: float = 5.0,
-        select: str = "random",
+        select: str = "tile",
         seed: int = 42,
         resample: bool = True,
         shuffle_statics: bool = False,
@@ -177,6 +202,8 @@ class DelphiDataset(Dataset):
             raise ValueError(
                 f"max_seq_length={max_seq_length} leaves no room for events after {n_statics} static tokens"
             )
+        if select not in SELECTS:
+            raise ValueError(f"select must be one of {list(SELECTS)}, got {select!r}")
         self.store = store
         self.indices = indices
         self.max_seq_length = max_seq_length
@@ -189,9 +216,35 @@ class DelphiDataset(Dataset):
         self.ignore_index = ignore_index
         self._target_vocab_size = store.vocab.target_vocab_size
         self._epoch = 0
+        # The length of each person's first window, see `_tile`. Drawn once, because the
+        # number of windows depends on it and `__len__` cannot change between epochs.
+        self._span = max_seq_length - n_statics
+        self._offsets = np.random.default_rng(seed).integers(1, max(self._span, 1) + 1, size=len(indices))
+        # Item `j` is window `j - first_item[i]` of person `indices[i]`, for the `i` with
+        # `first_item[i] <= j < first_item[i + 1]`.
+        windows = self._count_windows() if select == "tile" else np.ones(len(indices), dtype=np.int64)
+        self._first_item = np.concatenate([[0], np.cumsum(windows)])
+
+    def _count_windows(self) -> np.ndarray:
+        """Windows per person: enough for the longest sequence its no-event tokens can make."""
+        persons = np.asarray(self.indices, dtype=np.int64)
+        start, stop = self.store.offsets[persons], self.store.offsets[persons + 1]
+        events = (stop - start).astype(np.int64)
+        if self.max_seq_length <= 0:
+            return np.ones(len(persons), dtype=np.int64)
+        if self.no_event_mode == "regular":
+            grid = no_event_ages("regular", self.no_event_rate, MAX_AGE_DAYS, np.random.default_rng(0))
+            longest = events + np.searchsorted(grid, self.store.times[stop - 1], side="right")
+        elif self.no_event_mode == "random":
+            longest = events + int(100 / self.no_event_rate)
+        else:
+            longest = events
+        # Intervals past the first window, in full windows of `span`.
+        rest = np.maximum(longest - 1 - self._offsets, 0)
+        return 1 + -(-rest // self._span)
 
     def __len__(self) -> int:
-        return len(self.indices)
+        return int(self._first_item[-1])
 
     def set_epoch(self, epoch: int) -> None:
         """Advances the no-event draw when running without dataloader workers.
@@ -219,14 +272,18 @@ class DelphiDataset(Dataset):
         return np.random.default_rng([self.seed, int(epoch_seed) % 2**63, int(idx)])
 
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
-        """Draw a sequence from a single person."""
-        person = int(self.indices[idx])
+        """Draw a window of a single person's sequence."""
+        # `i` indexes persons, `idx` items; they coincide unless `select="tile"`. The RNG
+        # follows the person, so all windows of a person cut up the same no-event draw.
+        i = int(np.searchsorted(self._first_item, idx, side="right")) - 1
+        piece, pieces = idx - int(self._first_item[i]), int(self._first_item[i + 1] - self._first_item[i])
+        person = int(self.indices[i])
         sequence = self.store.sequence(person)
         # `astype` also copies out of the read-only memmap, which `torch.from_numpy` needs.
         tokens = sequence.pop("tokens").astype(np.int64)
         ages = sequence.pop("times").astype(np.int64)
         features = {name: _widen(array) for name, array in sequence.items()}
-        rng = self._rng(idx)
+        rng = self._rng(i)
 
         if self.no_event_mode != "none":
             extra = no_event_ages(self.no_event_mode, self.no_event_rate, int(ages[-1]), rng)
@@ -236,15 +293,19 @@ class DelphiDataset(Dataset):
         # tokens take their share of the length, so windows get shorter, not batches longer.
         statics = self.store.statics[person].astype(np.int64)
         width = self.max_seq_length + 1 - statics.size if self.max_seq_length > 0 else ages.size
-        start = 0
-        if ages.size > width:
+        start, stop = 0, ages.size
+        if self.select == "tile" and self.max_seq_length > 0:
+            start, stop = _tile(piece, pieces, ages.size, width, int(self._offsets[i]))
+        elif ages.size > width:
             if self.select == "left":
                 start = 0
             elif self.select == "right":
                 start = ages.size - width
             else:
                 start = int(rng.integers(0, ages.size - width + 1))
-            window = slice(start, start + width)
+            stop = start + width
+        if (start, stop) != (0, ages.size):
+            window = slice(start, stop)
             tokens, ages = tokens[window], ages[window]
             features = {name: array[window] for name, array in features.items()}
 
@@ -268,6 +329,15 @@ class DelphiDataset(Dataset):
         censored = labels >= self._target_vocab_size
         labels = np.where(censored, self.ignore_index, labels)
 
+        if tokens.size < 2:
+            # An empty window, see `_tile`, and no statics: one position of padding rather
+            # than none, so that a batch never has zero width.
+            tokens, ages = np.array([PAD_ID, PAD_ID]), np.array([PAD_AGE, PAD_AGE])
+            labels, censored = np.array([self.ignore_index]), np.array([False])
+            features = {
+                name: np.full(2, self.store.feature_fills[name], dtype=array.dtype) for name, array in features.items()
+            }
+
         return {
             "input_ids": torch.from_numpy(tokens[:-1]),
             "labels": torch.from_numpy(labels),
@@ -276,6 +346,39 @@ class DelphiDataset(Dataset):
             "targets_age": torch.from_numpy(ages[1:]),
             **{name: torch.from_numpy(array[:-1]) for name, array in features.items()},
         }
+
+
+def _tile(piece: int, pieces: int, length: int, width: int, offset: int) -> tuple[int, int]:
+    """`(start, stop)` of window `piece` of `pieces` over a sequence of `length` events.
+
+    Consecutive windows share their boundary event, which is the last target of one and
+    the first input of the next, so the `length - 1` intervals are each in exactly one
+    window. With `span = width - 1`, the windows start at intervals `0`, `offset`,
+    `offset + span`, `offset + 2 * span`, and so on.
+
+    Where a window starts must not depend on where the sequence ends. The model can tell
+    how far into its window a position is, and windows aligned to the end of the sequence
+    would tell it how close that end is: the last position of every full window would
+    predict the last event, a death, say. Not cutting a sequence that fits whole would
+    leak the same way, since a window that starts later would then imply a long sequence.
+    Here the boundaries follow from `offset` and the position alone, so windows past the
+    end of a sequence are simply empty: `stop - start == 1`, one event and no interval.
+
+    `offset`, from 1 to `span`, varies between persons so that windows start at every
+    position. `litgpt generate` starts its context at a prompt's most recent events, which
+    can be anywhere in a sequence, and the model has to have seen contexts like that.
+    """
+    span, intervals = width - 1, length - 1
+
+    def boundary(k: int) -> int:
+        if k == 0:
+            return 0
+        return min(offset + (k - 1) * span, intervals)
+
+    start, stop = boundary(piece), boundary(piece + 1)
+    if piece == pieces - 1 and stop < intervals:
+        raise RuntimeError(f"too few windows: {pieces} of width {width} and offset {offset} for {length} events")
+    return start, stop + 1
 
 
 def _widen(array: np.ndarray) -> np.ndarray:
@@ -374,9 +477,12 @@ class DelphiLifeEvents(LifeEventsDataModule):
     """`"none"`, `"regular"` (a fixed grid) or `"random"` (uniform ages), as in Delphi."""
     no_event_rate: float = 5.0
     """Years between no-event tokens."""
-    select: Literal["random", "left", "right"] = "random"
-    """Window taken from a sequence longer than `max_seq_length + 1`. The validation
-    split always uses `"left"`."""
+    select: Literal["tile", "random", "left", "right"] = "tile"
+    """How to window a sequence longer than `max_seq_length + 1`. `"tile"` cuts it into
+    consecutive windows, so an epoch holds every interval exactly once. `"random"` is
+    Delphi's one random window per person, which underweights the intervals at the ends
+    of long sequences, such as deaths at old age. `"left"` and `"right"` keep the first or
+    last window only. See `DelphiDataset`. The validation split always uses `"tile"`."""
     include_attn_mask: bool = True
     """Build the tie mask in the collate function. Turn this off to train with plain
     causal masking, or to build the mask yourself."""
@@ -413,10 +519,11 @@ class DelphiLifeEvents(LifeEventsDataModule):
                 shuffle_statics=self.shuffle_statics,
                 **common,
             )
-        # `select="left"` and no resampling, so the metric is comparable across
-        # evaluations; `seed + 1` so val never draws the same grid as train for an index.
+        # `select="tile"`, so the metric is the likelihood of every held-out interval, and no
+        # resampling, so it is comparable across evaluations; `seed + 1` so val never draws
+        # the same grid as train for an index.
         return DelphiDataset(
-            store, indices, self.max_seq_length, select="left", seed=self.seed + 1, resample=False, **common
+            store, indices, self.max_seq_length, select="tile", seed=self.seed + 1, resample=False, **common
         )
 
     def collate_fn(self) -> partial:

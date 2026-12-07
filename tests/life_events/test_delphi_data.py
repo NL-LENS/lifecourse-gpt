@@ -253,6 +253,8 @@ def _static_sample(data, person_id, **kwargs):
     """Person `person_id`'s sample, from a fresh dataset over the whole store."""
     store = data._store
     kwargs.setdefault("no_event_mode", "none")
+    # One item per person, and the whole sequence when it fits: `"tile"` would cut it.
+    kwargs.setdefault("select", "left")
     dataset = DelphiDataset(store, np.arange(len(store)), **kwargs)
     return dataset[list(np.asarray(store.ids)).index(person_id)]
 
