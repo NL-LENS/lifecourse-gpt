@@ -36,6 +36,8 @@ def generate_trajectories(
     pad_id: int = PAD_ID,
     pad_age: float = PAD_AGE,
     generator: torch.Generator | None = None,
+    scheduled_idx: torch.Tensor | None = None,
+    scheduled_age: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Continues each trajectory by sampling events and the ages at which they occur.
 
@@ -63,6 +65,16 @@ def generate_trajectories(
     plain causal mask of the cache is the right one because tie masking is deliberately
     absent here. The tie mask hides a token's own target, and at sampling time there is
     no target to leak. Any cache already set on `model` is cleared on the way out.
+
+    Scheduled events (see `ScheduledEvent`) are not sampled but inserted at the ages given in
+    `scheduled_idx` and `scheduled_age`. Each step draws the next sampled event as usual, and
+    when that would fall at or after the row's next scheduled event, the scheduled event is
+    inserted at its age instead and the draw discarded. Because the waiting time is
+    exponential, which is memoryless, this is exact: having seen no event until the
+    scheduled one, the wait from there on is distributed just as a fresh draw from the next
+    step's rate, which also takes the inserted event into account. A trajectory that
+    terminates stops receiving scheduled events, so the rule that decided them has to hold
+    only while the person is alive.
 
     Prompts are right-padded, as `delphi_collate_fn` builds them, and every trajectory
     continues from its own last real event. Each row writes new events at its own cache
@@ -99,6 +111,12 @@ def generate_trajectories(
         pad_age: Age written at positions after the end of a trajectory. The default
             matches the batches of `delphi_collate_fn`.
         generator: Optional RNG for reproducible sampling.
+        scheduled_idx: Optional. Scheduled event ids to insert, shape `(B, S)`, right-padded
+            with `pad_id`. They must lie at or past `model.config.target_vocab_size`: an
+            event the model also predicts would otherwise happen twice.
+        scheduled_age: Ages at which to insert them, shape `(B, S)`, ascending in each row
+            and no earlier than the row's last prompt token. Values at padded positions
+            are ignored.
 
     Returns:
         `(idx, age)`, each shape `(B, T + max_new_tokens)` however early sampling stops,
@@ -126,6 +144,7 @@ def generate_trajectories(
     repeatable = torch.tensor(
         [i for i in repeatable_tokens or () if i < target_vocab_size], dtype=torch.int64, device=idx.device
     )
+    schedule = _check_schedule(scheduled_idx, scheduled_age, age, lengths, pad_id, target_vocab_size)
 
     was_training = model.training
     model.eval()
@@ -155,6 +174,7 @@ def generate_trajectories(
                 pad_age,
                 generator,
                 target_vocab_size,
+                schedule,
             )
     finally:
         model.clear_kv_cache()
@@ -162,6 +182,45 @@ def generate_trajectories(
             model.train()
     # Cloned outside the context above, which is what clears the inference flag.
     return idx.clone(), age.clone()
+
+
+def _check_schedule(
+    scheduled_idx: torch.Tensor | None,
+    scheduled_age: torch.Tensor | None,
+    age: torch.Tensor,
+    lengths: torch.Tensor,
+    pad_id: int,
+    target_vocab_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Validates the schedule and returns `(ids, ages, is_real)`, or `None` without one."""
+    if scheduled_idx is None and scheduled_age is None:
+        return None
+    if scheduled_idx is None or scheduled_age is None:
+        raise ValueError("scheduled_idx and scheduled_age must be given together")
+    if scheduled_idx.shape != scheduled_age.shape or scheduled_idx.dim() != 2:
+        raise ValueError(
+            f"scheduled_idx and scheduled_age must have equal shape (B, S), but have "
+            f"{tuple(scheduled_idx.shape)} and {tuple(scheduled_age.shape)}"
+        )
+    if scheduled_idx.size(0) != age.size(0):
+        raise ValueError(f"The schedule has {scheduled_idx.size(0)} rows, the prompts {age.size(0)}")
+    if scheduled_idx.size(1) == 0:
+        return None
+    real = scheduled_idx != pad_id
+    if bool((real & (scheduled_idx < target_vocab_size)).any()):
+        raise ValueError(
+            f"Scheduled ids must be at least target_vocab_size={target_vocab_size}: the model also predicts "
+            "the ones below, so they would happen twice"
+        )
+    if not torch.equal(real, torch.arange(real.size(1), device=real.device) < real.sum(-1, keepdim=True)):
+        raise ValueError(f"The schedule must be right-padded: `pad_id={pad_id}` may only fill the end of a row")
+    last_prompt_age = age.gather(1, (lengths - 1)[:, None])
+    if bool((real & (scheduled_age < last_prompt_age)).any()):
+        raise ValueError("A scheduled event lies before the last prompt token: it would be inserted into the past")
+    ages = torch.where(real, scheduled_age, scheduled_age.new_zeros(()))
+    if bool((ages[:, 1:] < ages[:, :-1])[real[:, 1:]].any()):
+        raise ValueError("Scheduled ages must be ascending within each row")
+    return scheduled_idx, scheduled_age, real
 
 
 def _sample(
@@ -181,10 +240,12 @@ def _sample(
     pad_age: float,
     generator: torch.Generator | None,
     target_vocab_size: int,
+    schedule: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The sampling loop of `generate_trajectories`.
 
     Arguments are checked there. `lengths` counts the real tokens in each row of `idx`.
+    `schedule` is `(ids, ages, is_real)` as `_check_schedule` returns it.
     """
     B, T = idx.shape
     # Capped at the model's context, which the loop below refuses to run past. Checked
@@ -207,6 +268,8 @@ def _sample(
     # event is fed again, which rewrites the same keys and values into the same slot,
     # and whatever is sampled for it is discarded.
     done = torch.isin(idx, terminators).any(-1) | (last_age > max_age)
+    # Index of each row's next scheduled event.
+    next_scheduled = torch.zeros(B, dtype=torch.int64, device=idx.device)
 
     for step in range(max_new_tokens):
         if bool(done.all()):
@@ -256,12 +319,25 @@ def _sample(
         # Inverse CDF of Exponential(rate), evaluated as a product to avoid forming the
         # rate itself, which overflows where the model predicts a very short wait.
         wait = torch.clamp(-torch.log(uniform) * torch.exp(-log_rate), min=0.0, max=max_wait)
+        # Before rounding: whether the sampled event comes first is a question about
+        # continuous time. One that does, but rounds onto the scheduled day, stays first.
+        event_age = last_age.to(wait.dtype) + wait
         if not age.is_floating_point():
             # Rounded, not truncated. Ages are integer days, and truncation would shave
             # up to a day off every single step, so trajectories would drift steadily
             # too fast over the dozens of events in a lifetime.
             wait = wait.round()
         next_age = last_age + wait.to(age.dtype)
+
+        if schedule is not None:
+            scheduled_ids, scheduled_ages, scheduled_real = schedule
+            slot = next_scheduled.clamp(max=scheduled_ids.size(1) - 1)[:, None]
+            pending = (next_scheduled < scheduled_ids.size(1)) & scheduled_real.gather(1, slot).squeeze(1)
+            due = scheduled_ages.gather(1, slot).squeeze(1)
+            insert = ~done & pending & (event_age >= due.to(event_age.dtype))
+            next_token = torch.where(insert, scheduled_ids.gather(1, slot).squeeze(1), next_token)
+            next_age = torch.where(insert, due.to(age.dtype), next_age)
+            next_scheduled = next_scheduled + insert
 
         active = ~done
         out_idx[rows[active], pos[active]] = next_token[active].to(out_idx.dtype)

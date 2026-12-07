@@ -79,6 +79,23 @@ targets and are shuffled in training (`shuffle_statics`). The model's `target_vo
 vocabulary without the static tokens: only those logits count as event rates, in the loss and when
 sampling, so static tokens never add to the total event rate and `litgpt generate` never samples them.
 
+Some events are not random at all. For example, a registry that records income every January 1st produces an
+`INCOME` event whose date is certain. Delphi's exponential waiting times cannot express "in exactly
+one year", so such an event is better declared than predicted, in `data.init_args.scheduled_events`:
+
+```bash
+--data.init_args.scheduled_events '[{event: INCOME, month: 1, day: 1, min_age: 18}]'
+```
+
+A scheduled event recurs every year on `month`/`day`, from the first such date on or after the
+person's `min_age`-th birthday. It stays in the sequences as an input, but sits after the other events
+in the vocabulary, past `target_vocab_size`, so it is never a prediction target. The wait up to it
+still enters the loss, as the evidence that no other event happened first. `litgpt generate`
+inserts it by its rule, from each person's birthdate, until the trajectory terminates. This is only
+right when the rule determines every occurrence given what the model sees. For example, income that stops at death
+qualifies, income that starts with a first job does not. Changing `scheduled_events` requires
+rebuilding the cache.
+
 To sample trajectories from a trained checkpoint:
 
 ```bash

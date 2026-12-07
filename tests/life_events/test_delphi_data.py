@@ -38,12 +38,15 @@ def test_reserves_pad_and_no_event(tmp_path, dataset):
 def test_batch_contract(tmp_path, dataset):
     data = prepared(tmp_path, dataset)
     batch = next(iter(data.train_dataloader()))
-    assert set(batch) == {"input_ids", "labels", "age", "targets_age", "pad_mask", "attn_mask"}
+    assert set(batch) == {"input_ids", "labels", "censored", "age", "targets_age", "pad_mask", "attn_mask"}
     b, t = batch["input_ids"].shape
     assert t == data.max_seq_length  # pad_to_max_seq_length keeps `T` stable for torch.compile
     for key in ("labels", "age", "targets_age"):
         assert batch[key].shape == (b, t) and batch[key].dtype == torch.int64
-    assert batch["pad_mask"].shape == (b, t) and batch["pad_mask"].dtype == torch.bool
+    for key in ("pad_mask", "censored"):
+        assert batch[key].shape == (b, t) and batch[key].dtype == torch.bool
+    # Nothing is scheduled here, so nothing is censored.
+    assert not batch["censored"].any()
     assert batch["attn_mask"].shape == (b, 1, t, t) and batch["attn_mask"].dtype == torch.bool
 
     # `chunked_cross_entropy_exp_waiting_time` gathers the waiting time at the last

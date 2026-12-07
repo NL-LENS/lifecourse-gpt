@@ -137,8 +137,9 @@ class Config:
     token_dropout: float = 0.0
     # Number of leading vocabulary entries that can be targets, i.e. possible outcomes of
     # the time-to-event process. Only their logits enter the total event rate, in the loss
-    # and when sampling; the rest -- static person-level tokens, which the data module
-    # places last, and any padding up to `padded_vocab_size` -- can be read but never occur.
+    # and when sampling; the rest -- scheduled events and static person-level tokens, which
+    # the data module places last, and any padding up to `padded_vocab_size` -- can be read
+    # but are never predicted.
     # `None` means `vocab_size`. `litgpt.pretrain` sets it from a life-events data module.
     target_vocab_size: int | None = None
 

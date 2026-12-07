@@ -18,6 +18,7 @@ def chunked_cross_entropy_exp_waiting_time(
     chunk_size: int = 128,
     attn_mask: torch.Tensor | None = None,
     target_vocab_size: int | None = None,
+    censored: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     """Negative log-likelihood of a continuous-time competing-risks process.
 
@@ -45,6 +46,19 @@ def chunked_cross_entropy_exp_waiting_time(
     suppress them, which it only does slowly as they are never targets, and until it has,
     the fitted rate would disagree with the one `generate_trajectories` samples from.
 
+    A position whose next token is a scheduled event (see `ScheduledEvent`) is `censored`:
+    the event's timing was known in advance, so nothing about it is predicted. The wait up
+    to it still says that no predicted event happened first, which contributes the survival
+    term `-total_rate * dt` and nothing else. It goes into `loss_dt`. Dropping such positions
+    instead would discard that evidence and bias every rate upwards.
+
+    Both terms are averaged over every position in the likelihood, predicted and censored
+    alike, so `loss_ce + loss_dt` is the negative log-likelihood per position, as without
+    censoring. Averaging over the predicted events alone would not do: a batch with few of
+    them, say no deaths among many years of scheduled income, would divide its survival terms
+    by a small count and weigh them far more than another batch's, which biases the rates
+    downwards.
+
     Args:
         logits: Log rates, shape `(B, T, V)`, or the list of chunks produced by
             `Delphi.forward` with `lm_head_chunk_size > 0`.
@@ -71,9 +85,11 @@ def chunked_cross_entropy_exp_waiting_time(
         target_vocab_size: Number of leading logits that are possible outcomes, as
             `config.target_vocab_size`. `None` uses them all. Every target inside `pad_mask`
             must be one of them.
+        censored: Optional. `True` at positions whose target is a scheduled event, shape
+            `(B, T)`. Must not overlap `pad_mask`. `None` means none.
 
     Returns:
-        `{"loss_ce": ..., "loss_dt": ...}`, each a scalar averaged over `pad_mask`.
+        `{"loss_ce": ..., "loss_dt": ...}`, each a scalar averaged over `pad_mask | censored`.
     """
     # See `chunked_cross_entropy` for why chunking bounds the backward memory spike.
     if isinstance(logits, list):
@@ -85,6 +101,7 @@ def chunked_cross_entropy_exp_waiting_time(
     logits = logits.reshape(-1, logits.size(-1))
     targets = targets.reshape(-1)
     pad_mask = pad_mask.reshape(-1)
+    censored = torch.zeros_like(pad_mask) if censored is None else censored.reshape(-1)
     # The minimum difference in age is 1 because simultaneous events are masked out.
     waiting_time = torch.clamp(targets_age - age, min=1)
     if attn_mask is not None:
@@ -102,11 +119,12 @@ def chunked_cross_entropy_exp_waiting_time(
         chunk_size = max(logits.size(0), 1)
 
     ce_chunks, dt_chunks = [], []
-    for logit_chunk, target_chunk, wait_chunk, mask_chunk in zip(
+    for logit_chunk, target_chunk, wait_chunk, mask_chunk, censored_chunk in zip(
         logits.split(chunk_size),
         safe_targets.split(chunk_size),
         waiting_time.split(chunk_size),
         pad_mask.split(chunk_size),
+        censored.split(chunk_size),
     ):
         log_total_rate = torch.logsumexp(logit_chunk, dim=-1)
         target_log_rate = logit_chunk.gather(-1, target_chunk).squeeze(-1)
@@ -120,9 +138,10 @@ def chunked_cross_entropy_exp_waiting_time(
         # device synchronization that a data-dependent index would force.
         zero = torch.zeros((), device=logits.device, dtype=log_total_rate.dtype)
         ce_chunks.append(torch.where(mask_chunk, log_total_rate - target_log_rate, zero))
-        dt_chunks.append(torch.where(mask_chunk, rate_times_wait - log_effective_rate, zero))
+        survival = torch.where(censored_chunk, rate_times_wait, zero)
+        dt_chunks.append(torch.where(mask_chunk, rate_times_wait - log_effective_rate, survival))
 
-    non_masked_elems = pad_mask.sum()
+    non_masked_elems = (pad_mask | censored).sum()
     # See [non_masked_elems div note] in `chunked_cross_entropy`.
     denominator = non_masked_elems.maximum(torch.ones_like(non_masked_elems))
     return {

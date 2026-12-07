@@ -132,6 +132,12 @@ class DelphiDataset(Dataset):
     would claim that nothing happened in between. This mirrors Delphi, whose sex and
     lifestyle tokens open every sequence and are never predicted.
 
+    Scheduled events, if the vocabulary has any, stay in the sequence as inputs, but are
+    never predicted: their label is set to `ignore_index` and `censored` is set instead. The
+    wait up to a scheduled event is still evidence that nothing else happened first, and
+    `censored` is how the loss is told to count it. Which event comes next was never in
+    doubt, so there is nothing to predict about it.
+
     Note features, if the cache has any, travel with their events through all of this.
     Inserted no-event and static tokens take each feature's fill value. They are emitted
     aligned with `input_ids`, as floats or int64 depending on their type. Delphi itself
@@ -181,6 +187,7 @@ class DelphiDataset(Dataset):
         self.resample = resample
         self.shuffle_statics = shuffle_statics
         self.ignore_index = ignore_index
+        self._target_vocab_size = store.vocab.target_vocab_size
         self._epoch = 0
 
     def __len__(self) -> int:
@@ -256,9 +263,15 @@ class DelphiDataset(Dataset):
             # the window starts at birth; otherwise its wait from age 0 would be a lie.
             labels[: statics.size - 1 + int(start > 0)] = self.ignore_index
 
+        # Past the statics, so a label already ignored stays out of the survival terms too:
+        # a first windowed event's wait from age 0 would be just as untrue for a scheduled one.
+        censored = labels >= self._target_vocab_size
+        labels = np.where(censored, self.ignore_index, labels)
+
         return {
             "input_ids": torch.from_numpy(tokens[:-1]),
             "labels": torch.from_numpy(labels),
+            "censored": torch.from_numpy(censored),
             "age": torch.from_numpy(ages[:-1]),
             "targets_age": torch.from_numpy(ages[1:]),
             **{name: torch.from_numpy(array[:-1]) for name, array in features.items()},
@@ -299,6 +312,7 @@ def delphi_collate_fn(
     batch = {
         "input_ids": pad("input_ids", pad_id),
         "labels": pad("labels", ignore_index),
+        "censored": pad("censored", False),
         "age": pad("age", PAD_AGE),
         "targets_age": pad("targets_age", PAD_AGE),
     }
@@ -306,7 +320,8 @@ def delphi_collate_fn(
         batch[name] = pad(name, fill)
     # `<no_event>` is an ordinary token id, so positions whose target is one stay True
     # here and do contribute to both loss terms. Right-padding is excluded, and so are
-    # positions whose target is a static token.
+    # positions whose target is a static token or a scheduled event; the latter are in
+    # `censored` instead.
     batch["pad_mask"] = batch["labels"] != ignore_index
     if include_attn_mask:
         # Not `pad_mask`: a static token has no target but must stay visible as a key.
@@ -325,15 +340,18 @@ class DelphiLifeEvents(LifeEventsDataModule):
     Batches are dicts of `(B, T)` tensors, plus a `(B, 1, T, T)` mask:
         `input_ids`, `age`      -> `Delphi.forward(idx=..., age=...)`
         `labels`, `targets_age` -> the cross-entropy target and its age
-        `pad_mask`              -> `True` at positions in the loss: real tokens whose
-                                   target is not padding or a static token
+        `pad_mask`              -> `True` at positions predicting an event: real tokens
+                                   whose target is not padding, a static token or a
+                                   scheduled event
+        `censored`              -> `True` at positions whose target is a scheduled event,
+                                   which add only the survival term to the loss
         `attn_mask`             -> causal + padding + tie mask, for `Delphi.forward`
         `note_<name>`           -> one per `notes_fields` entry, aligned with `input_ids`
 
     `litgpt.pretrain` sets the model config's `vocab_size` and `padded_vocab_size` to this
     module's `vocab_size`, and `target_vocab_size` to its `target_vocab_size`, once the cache
-    is built. With `static_fields` the two differ: the static tokens are inputs only, and
-    `target_vocab_size` keeps them out of the total event rate in
+    is built. With `static_fields` or `scheduled_events` the two differ: those tokens are
+    inputs only, and `target_vocab_size` keeps them out of the total event rate in
     `chunked_cross_entropy_exp_waiting_time`.
 
     Two known reporting quirks, neither of which affects the training objective:

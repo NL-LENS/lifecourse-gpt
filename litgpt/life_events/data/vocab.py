@@ -30,30 +30,46 @@ class EventVocab:
     which `build_event_cache` keeps alphabetical. Which specials exist is up to the
     architecture: For example, Delphi reserves `("<pad>", "<no_event>")`.
 
+    Scheduled events (see `ScheduledEvent`) follow the other events. They are events, with
+    times, but their timing is known in advance, so a model reads them and never predicts
+    them. Placing them after the predicted events keeps those contiguous: `target_vocab_size`
+    is where the predicted events end.
+
     Static person-level attributes, such as gender, come last, as labels `"<FIELD>=<value>"`.
     They are tokens a model can read but should never predict, and sit after the events so
     that adding them to a vocabulary does not renumber any event.
 
+    The layout is therefore `specials | predicted events | scheduled events | statics`.
+
     Args:
-        events: Event names, without the special tokens.
+        events: Names of the events a model predicts, without the special tokens.
         specials: Reserved tokens, padding first.
         statics: Static attribute labels, as `static_label` builds them.
+        scheduled: Names of the scheduled events.
     """
 
     def __init__(
-        self, events: Sequence[str], specials: Sequence[str] = ("<pad>",), statics: Sequence[str] = ()
+        self,
+        events: Sequence[str],
+        specials: Sequence[str] = ("<pad>",),
+        statics: Sequence[str] = (),
+        scheduled: Sequence[str] = (),
     ) -> None:
-        events, specials, statics = list(events), tuple(specials), list(statics)
+        events, specials, statics, scheduled = list(events), tuple(specials), list(statics), list(scheduled)
         if not specials:
             raise ValueError("`specials` must contain at least the padding token")
-        if len(set(events) | set(statics)) != len(events) + len(statics):
-            raise ValueError("`events` and `statics` contain duplicates")
+        labels = [*events, *scheduled, *statics]
+        if len(set(labels)) != len(labels):
+            raise ValueError("`events`, `scheduled` and `statics` contain duplicates")
         for special in specials:
-            if special in events or special in statics:
-                raise ValueError(f"{special!r} is added automatically and must not appear in `events` or `statics`")
+            if special in labels:
+                raise ValueError(
+                    f"{special!r} is added automatically and must not appear in `events`, `scheduled` or `statics`"
+                )
         self.specials = specials
-        self.n_events = len(events)
-        self.itos: list[str] = [*specials, *events, *statics]
+        self.n_events = len(events) + len(scheduled)
+        self.n_scheduled = len(scheduled)
+        self.itos: list[str] = [*specials, *labels]
         self.stoi: dict[str, int] = {event: i for i, event in enumerate(self.itos)}
 
     @property
@@ -69,12 +85,35 @@ class EventVocab:
         return len(self.specials)
 
     @property
+    def first_scheduled_id(self) -> int:
+        return self.first_static_id - self.n_scheduled
+
+    @property
     def first_static_id(self) -> int:
         return self.first_event_id + self.n_events
 
     @property
+    def target_vocab_size(self) -> int:
+        """Entries a model can predict: the specials and the events that are not scheduled."""
+        return self.first_scheduled_id
+
+    @property
     def events(self) -> list[str]:
+        """Every event, scheduled ones included, in id order."""
         return self.itos[self.first_event_id : self.first_static_id]
+
+    @property
+    def target_events(self) -> list[str]:
+        """The events a model predicts: all but the scheduled ones."""
+        return self.itos[self.first_event_id : self.first_scheduled_id]
+
+    @property
+    def scheduled(self) -> list[str]:
+        return self.itos[self.first_scheduled_id : self.first_static_id]
+
+    @property
+    def scheduled_ids(self) -> list[int]:
+        return list(range(self.first_scheduled_id, self.first_static_id))
 
     @property
     def statics(self) -> list[str]:
@@ -99,7 +138,8 @@ class EventVocab:
         payload = {
             "version": VOCAB_VERSION,
             "specials": list(self.specials),
-            "events": self.events,
+            "events": self.target_events,
+            "scheduled": self.scheduled,
             "statics": self.statics,
         }
         path.write_text(json.dumps(payload, indent=2))
@@ -120,10 +160,15 @@ class EventVocab:
                 "A vocabulary built for a different set of reserved tokens is not compatible; "
                 "delete the cache directory to rebuild."
             )
-        return cls(payload["events"], specials=saved, statics=payload.get("statics", []))
+        return cls(
+            payload["events"],
+            specials=saved,
+            statics=payload.get("statics", []),
+            scheduled=payload.get("scheduled", []),
+        )
 
     def __repr__(self) -> str:
         return (
-            f"EventVocab(vocab_size={self.vocab_size}, specials={list(self.specials)}, events={self.events}, "
-            f"statics={self.statics})"
+            f"EventVocab(vocab_size={self.vocab_size}, specials={list(self.specials)}, events={self.target_events}, "
+            f"scheduled={self.scheduled}, statics={self.statics})"
         )
