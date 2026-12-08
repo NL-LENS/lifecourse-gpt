@@ -379,14 +379,24 @@ def _write_event_stream(
         arrays.clear()
 
 
-def _resolve_vocab(con: Any, specials: Sequence[str], vocab_path: Path | None, time_ok: str) -> tuple[EventVocab, bool]:
+def _resolve_vocab(
+    con: Any, specials: Sequence[str], vocab_path: Path | None, time_ok: str, scheduled: Sequence[str] = ()
+) -> tuple[EventVocab, bool]:
     """The vocabulary at `vocab_path` if there is one, else the events found in the data.
 
     Returns the vocabulary and whether it was loaded. A derived one is not saved here:
-    its static labels are only known once the individuals that survive are.
+    its static labels are only known once the individuals that survive are. `scheduled`
+    names the events placed after the others, past `target_vocab_size`; a loaded vocabulary
+    has to schedule exactly those.
     """
     if vocab_path is not None and Path(vocab_path).is_file():
-        return EventVocab.load(Path(vocab_path), specials), True
+        vocab = EventVocab.load(Path(vocab_path), specials)
+        if set(vocab.scheduled) != set(scheduled):
+            raise ValueError(
+                f"{vocab_path} schedules {vocab.scheduled}, but scheduled_events names {sorted(scheduled)}. "
+                "Which events are scheduled decides the token ids, so the two have to agree."
+            )
+        return vocab, True
     # Scanned straight off the Parquet view rather than a materialised table: a
     # distinct aggregate holds only the labels, not the corpus. The join and the time
     # filter mirror `_events`, so the vocabulary has no entry that never survives --
@@ -400,7 +410,18 @@ def _resolve_vocab(con: Any, specials: Sequence[str], vocab_path: Path | None, t
             f"WHERE s.event IS NOT NULL AND s.time IS NOT NULL AND {time_ok} ORDER BY event"
         ).fetchall()
     ]
-    return EventVocab(labels, specials), False
+    missing = sorted(set(scheduled) - set(labels))
+    if missing:
+        raise ValueError(
+            f"Scheduled event(s) {missing} do not occur in the data. A model cannot read an event it never saw; "
+            "check the spelling against the EVENT column."
+        )
+    # In the same collation-derived order as the rest of the vocabulary.
+    return EventVocab(
+        [label for label in labels if label not in scheduled],
+        specials,
+        scheduled=[label for label in labels if label in scheduled],
+    ), False
 
 
 def _static_tokens(
@@ -419,7 +440,7 @@ def _static_tokens(
         statics = sorted(
             {static_label(field, v) for field in fields for v in [*uniques[field].tolist(), UNKNOWN_STATIC]}
         )
-        vocab = EventVocab(vocab.events, specials, statics)
+        vocab = EventVocab(vocab.target_events, specials, statics, vocab.scheduled)
     statics = np.empty((len(values[fields[0]]), len(fields)), dtype=np.int64)
     for j, field in enumerate(fields):
         ids = []
@@ -455,6 +476,7 @@ def build_event_cache(
     birthdate_column: str = "BIRTHDATE",
     notes_fields: Mapping[str, NoteField] | None = None,
     static_fields: Sequence[str] = (),
+    scheduled_events: Sequence[str] = (),
     min_events: int = 2,
     distinct_events: bool = True,
     on_missing_birthdate: Literal["drop", "error"] = "drop",
@@ -479,6 +501,9 @@ def build_event_cache(
     static_fields = list(static_fields)
     if len(set(static_fields)) != len(static_fields):
         raise ValueError(f"static_fields contains duplicates: {static_fields}")
+    scheduled_events = list(scheduled_events)
+    if len(set(scheduled_events)) != len(scheduled_events):
+        raise ValueError(f"scheduled_events contains duplicates: {scheduled_events}")
 
     time_sql = time_expr(time_origin)
     use_birthdate = needs_birthdate(time_origin)
@@ -542,7 +567,7 @@ def build_event_cache(
         # unknown-event count have to share it, or a row dropped for its time gets
         # reported a second time as an unknown label.
         time_ok = f"{time_sql} IS NOT NULL" if min_time is None else f"{time_sql} >= {int(min_time)}"
-        vocab, vocab_loaded = _resolve_vocab(con, specials, vocab_path, time_ok)
+        vocab, vocab_loaded = _resolve_vocab(con, specials, vocab_path, time_ok, scheduled_events)
         # `rank` is the *alphabetical* position, which `token` only coincides with
         # when the vocabulary was derived from the data. An overridden `vocab_path`
         # may be in any order, and co-occurring events still have to come out
@@ -674,7 +699,7 @@ def build_event_cache(
         "n_persons": int(ids.size),
         "n_events": n_events,
         "vocab_size": vocab.vocab_size,
-        "target_vocab_size": vocab.first_static_id,
+        "target_vocab_size": vocab.target_vocab_size,
         "stats": {k: int(v) for k, v in stats.items()},
         "time": {"origin": time_origin, "unit": TIME_UNIT, "offset_reference": "1970-01-01"},
         "filters": {"min_events": int(min_events), "min_time": None if min_time is None else int(min_time)},
@@ -682,6 +707,7 @@ def build_event_cache(
             name: {"field": spec.field, "dtype": spec.dtype, "fill": spec.fill} for name, spec in notes_fields.items()
         },
         "statics": static_fields,
+        "scheduled": vocab.scheduled,
         "id_type": id_type,
         "id": {"column": id_column, "field": id_field, "static_column": static_id_column},
         "sources": {"events": list(event_paths), "persons": None if person_path is None else str(person_path)},
@@ -700,6 +726,8 @@ def summarize(meta: dict, cache_dir: Path) -> str:
         lines.append("  note features: " + ", ".join(meta["features"]))
     if meta["statics"]:
         lines.append("  static fields: " + ", ".join(meta["statics"]))
+    if meta.get("scheduled"):
+        lines.append("  scheduled events (read, never predicted): " + ", ".join(meta["scheduled"]))
     dropped = []
     if stats["n_no_birthdate"]:
         dropped.append(
@@ -714,5 +742,7 @@ def summarize(meta: dict, cache_dir: Path) -> str:
     if dropped:
         lines.append("  dropped: " + ", ".join(dropped))
     if meta["target_vocab_size"] != meta["vocab_size"]:
-        lines.append(f"  target_vocab_size={meta['target_vocab_size']} (the vocabulary without the static tokens)")
+        lines.append(
+            f"  target_vocab_size={meta['target_vocab_size']} (the vocabulary without the scheduled and static tokens)"
+        )
     return "\n".join(lines)

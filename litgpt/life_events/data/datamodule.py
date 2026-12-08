@@ -19,6 +19,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 from litgpt.data.base import DataModule
+from litgpt.life_events.data.schedule import ScheduledEvent
 from litgpt.life_events.data.source import BIRTH_ORIGIN, NoteField, build_event_cache, needs_birthdate, summarize
 from litgpt.life_events.data.store import SequenceStore
 from litgpt.life_events.data.vocab import EventVocab
@@ -95,6 +96,12 @@ class LifeEventsDataModule(DataModule):
     """Columns of the person dataset holding static attributes, e.g. `["GENDER"]`. Each
     value becomes a vocabulary token `"GENDER=<value>"`, missing values `"GENDER=<unknown>"`.
     Requires `person_path`. Where the tokens go in a sample is up to the subclass."""
+    scheduled_events: list[ScheduledEvent] = field(default_factory=list)
+    """Events whose timing is known in advance because they recur on a fixed calendar date,
+    e.g. `[{event: INCOME, month: 1, day: 1, min_age: 18}]`. They stay in the sequences, but
+    sit after the other events in the vocabulary, past `target_vocab_size`, so a model reads
+    them and never predicts them. A generator inserts them by their rule instead. Changing
+    this field requires rebuilding the cache, since it decides the token ids."""
 
     min_events: int = 2
     """Drop individuals with fewer events than this. Two is the floor: one event has no
@@ -166,6 +173,12 @@ class LifeEventsDataModule(DataModule):
         self.notes_fields = {
             name: spec if isinstance(spec, NoteField) else NoteField(**spec) for name, spec in self.notes_fields.items()
         }
+        self.scheduled_events = [
+            spec if isinstance(spec, ScheduledEvent) else ScheduledEvent(**spec) for spec in self.scheduled_events
+        ]
+        labels = [spec.event for spec in self.scheduled_events]
+        if len(set(labels)) != len(labels):
+            raise ValueError(f"scheduled_events names an event more than once: {labels}")
         self.cache_dir = Path(self.cache_dir)
         self.train_dataset: Dataset | None = None
         self.val_dataset: Dataset | None = None
@@ -196,10 +209,16 @@ class LifeEventsDataModule(DataModule):
 
     @property
     def target_vocab_size(self) -> int:
-        """Vocabulary entries that are events, special tokens included: all but the statics."""
+        """Vocabulary entries a model predicts, special tokens included: all but the scheduled
+        events and the statics."""
         if self.vocab is None:
             self.vocab = EventVocab.load(self.cache_dir / "vocab.json", self.specials)
-        return self.vocab.first_static_id
+        return self.vocab.target_vocab_size
+
+    @property
+    def scheduled_labels(self) -> list[str]:
+        """The labels of `scheduled_events`."""
+        return [spec.event for spec in self.scheduled_events]
 
     def prepare_data(self) -> None:
         marker = self.cache_dir / "meta.json"
@@ -227,6 +246,7 @@ class LifeEventsDataModule(DataModule):
             birthdate_column=self.birthdate_column,
             notes_fields=self.notes_fields,
             static_fields=self.static_fields,
+            scheduled_events=self.scheduled_labels,
             min_events=self.min_events,
             distinct_events=self.distinct_events,
             on_missing_birthdate=self.on_missing_birthdate,
@@ -252,6 +272,11 @@ class LifeEventsDataModule(DataModule):
                 f"{self.cache_dir} was built with static_fields={list(self._store.static_fields)}, "
                 f"got {self.static_fields}. Delete it to rebuild: `rm -rf {self.cache_dir}`"
             )
+        if set(self.vocab.scheduled) != set(self.scheduled_labels):
+            raise ValueError(
+                f"{self.cache_dir} was built with the scheduled events {self.vocab.scheduled}, "
+                f"got {self.scheduled_labels}. Delete it to rebuild: `rm -rf {self.cache_dir}`"
+            )
 
         generator = torch.Generator().manual_seed(self.seed)
         order = torch.randperm(len(self._store), generator=generator).numpy()
@@ -266,8 +291,11 @@ class LifeEventsDataModule(DataModule):
         self.train_dataset = self.make_dataset(self._store, train_idx, train=True)
         self.val_dataset = self.make_dataset(self._store, val_idx, train=False)
 
+        # A dataset may cut a sequence into several items, see `DelphiDataset`'s `select`.
+        items = (len(self.train_dataset), len(self.val_dataset))
+        windows = f" in {items[0]:,} / {items[1]:,} windows" if items != (len(train_idx), len(val_idx)) else ""
         print(
-            f"{self.cache_dir}: {len(self.train_dataset):,} train / {len(self.val_dataset):,} val sequences, "
+            f"{self.cache_dir}: {len(train_idx):,} train / {len(val_idx):,} val sequences{windows}, "
             f"vocab_size={self.vocab.vocab_size}"
         )
 

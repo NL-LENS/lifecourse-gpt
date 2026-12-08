@@ -79,6 +79,11 @@ def setup(
     otherwise read them as events. Static tokens are never sampled: they lie past the
     model's `target_vocab_size`.
 
+    Scheduled events, if the checkpoint's data declares `scheduled_events`, are not sampled
+    either: each one is inserted by its rule, from the person's birthdate, at every date
+    after the prompt until the trajectory terminates or passes `max_age`. They count as
+    `GENERATED` and towards `max_new_tokens`.
+
     Args:
         checkpoint_dir: A checkpoint directory written by `litgpt pretrain`, e.g.
             `out/pretrain/delphi-2m/final`. Its data config has to point at the prepared
@@ -153,10 +158,11 @@ def setup(
                 f"The vocabulary in {data.cache_dir} has {vocab.vocab_size} entries, the model was configured "
                 f"for vocab_size={model.config.vocab_size}. The cache no longer matches this checkpoint."
             )
-        if model.config.target_vocab_size != vocab.first_static_id:
+        if model.config.target_vocab_size != vocab.target_vocab_size:
             raise ValueError(
                 f"The model was configured with target_vocab_size={model.config.target_vocab_size}, but {data.cache_dir} has "
-                f"{vocab.first_static_id} events before its {len(vocab.statics)} static tokens."
+                f"{vocab.target_vocab_size} predicted entries before its {vocab.n_scheduled} scheduled and "
+                f"{len(vocab.statics)} static tokens."
             )
         termination = vocab.encode(termination_events or [])
         repeatable = vocab.encode([NO_EVENT_TOKEN] if repeatable_events is None else repeatable_events)
@@ -174,10 +180,16 @@ def setup(
             + f" on {device}"
         )
 
+        until = int(np.ceil(max_age * DAYS_PER_YEAR))
+        schedules = {i: _schedule(store, i, data, prompt, until) for i, prompt in prompts.items()}
+
         generator = torch.Generator(device=device).manual_seed(seed)
         columns: dict[str, list[np.ndarray]] = {name: [] for name in ("ID", "SAMPLE", "TIME", "EVENT", "GENERATED")}
         for chunk in _chunks(rows, batch_size):
             idx, age = _pad([prompts[i] for i, _ in chunk], device)
+            scheduled_idx = scheduled_age = None
+            if data.scheduled_events:
+                scheduled_idx, scheduled_age = _pad([schedules[i] for i, _ in chunk], device)
             idx, age = generate_trajectories(
                 model,
                 idx,
@@ -188,6 +200,8 @@ def setup(
                 no_repeat=no_repeat,
                 repeatable_tokens=repeatable,
                 generator=generator,
+                scheduled_idx=scheduled_idx,
+                scheduled_age=scheduled_age,
             )
             idx, age = idx.cpu().numpy(), age.cpu().numpy()
             for b, (i, sample) in enumerate(chunk):
@@ -282,6 +296,7 @@ def _encode_prompts(
         event_column=data.event_column,
         birthdate_column=data.birthdate_column,
         static_fields=data.static_fields,
+        scheduled_events=data.scheduled_labels,
         # A single event is a usable prompt, unlike a training sequence.
         min_events=1,
         distinct_events=data.distinct_events,
@@ -328,6 +343,34 @@ def _build_prompt(
         raise ValueError(f"A prompt of {max_length} tokens leaves no room for events after {statics.size} static ones")
     tokens, ages = tokens[-n_events:], ages[-n_events:]
     return np.concatenate([statics, tokens]), np.concatenate([np.zeros(statics.size, dtype=ages.dtype), ages])
+
+
+def _schedule(
+    store: SequenceStore, i: int, data: DelphiLifeEvents, prompt: tuple[np.ndarray, np.ndarray], until: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Person `i`'s scheduled events after `prompt`, up to age `until`, as ascending `(tokens, ages)`.
+
+    Each one is due on every date its rule gives from the person's birthdate, except dates
+    before the last prompt token, which lie in the past, and dates on or before the
+    prompt's last occurrence of that event, which it already has.
+    """
+    tokens, ages = prompt
+    birth = int(store.time_offsets[i])
+    parts = []
+    for spec in data.scheduled_events:
+        token = store.vocab.stoi[spec.event]
+        due = spec.ages(birth, until)
+        keep = due >= ages[-1]
+        seen = ages[tokens == token]
+        if seen.size:
+            keep &= due > seen.max()
+        parts.append((np.full(int(keep.sum()), token, dtype=np.int64), due[keep]))
+    if not parts:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+    scheduled_tokens = np.concatenate([part[0] for part in parts])
+    scheduled_ages = np.concatenate([part[1] for part in parts])
+    order = np.argsort(scheduled_ages, kind="stable")
+    return scheduled_tokens[order], scheduled_ages[order]
 
 
 def _chunks(rows: list, size: int) -> Iterator[list]:

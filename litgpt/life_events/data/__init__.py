@@ -15,6 +15,7 @@ The data-loading cache is stored in binary numpy files.
 """
 
 from litgpt.life_events.data.datamodule import LifeEventsDataModule
+from litgpt.life_events.data.schedule import ScheduledEvent
 from litgpt.life_events.data.source import BIRTH_ORIGIN, EPOCH_ORIGIN, NoteField, build_event_cache
 from litgpt.life_events.data.store import SequenceStore
 from litgpt.life_events.data.vocab import EventVocab
@@ -25,6 +26,7 @@ __all__ = [
     "EventVocab",
     "LifeEventsDataModule",
     "NoteField",
+    "ScheduledEvent",
     "SequenceStore",
     "build_event_cache",
 ]
