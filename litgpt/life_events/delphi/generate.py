@@ -14,7 +14,8 @@ from collections.abc import Sequence
 import torch
 
 from litgpt.life_events.delphi.data import NO_EVENT_ID, PAD_AGE, PAD_ID
-from litgpt.life_events.delphi.model import Delphi
+from litgpt.life_events.delphi.hazard import bin_bounds, sample_piecewise
+from litgpt.life_events.delphi.model import Delphi, HazardOutput
 
 __all__ = ["generate_trajectories"]
 
@@ -54,6 +55,12 @@ def generate_trajectories(
     to `t_min`, which caps the rate at `1 / t_min` and which the per-type form cannot
     express (the cap applies to the total rate, not to any individual one).
 
+    A model with `config.hazard_bins` has hazards that change with the days since the last
+    event, and with `config.calendar_hazard` with the date as well. Its next event falls on
+    the first day whose cumulative hazard reaches an `Exponential(1)` draw, and its type is
+    drawn in proportion to the hazards on that day; see `hazard.sample_piecewise`. Waits are
+    whole days then, and `t_min` does not apply.
+
     Only the first `model.config.target_vocab_size` logits are events that can occur, exactly as
     in the loss, so static person-level tokens and vocabulary padding are never sampled
     and never add to the total rate. They may still appear in the prompt.
@@ -78,8 +85,8 @@ def generate_trajectories(
             trained on (days). Values at padded positions are ignored.
         max_new_tokens: Maximum number of events to append per trajectory.
         birthdate: Each row's birthdate in days since 1970-01-01, shape `(B,)`. Required
-            by a model with `calendar_encoding`, which dates prompt and sampled events
-            alike at `birthdate + age`; ignored otherwise.
+            by a model with `calendar_encoding` or `calendar_hazard`, which date prompt and
+            sampled events alike at `birthdate + age`; ignored otherwise.
         max_age: Stop a trajectory once its age passes this.
         termination_tokens: Event ids that end a trajectory, typically death. A
             trajectory that emits one is padded from then on.
@@ -131,6 +138,8 @@ def generate_trajectories(
     repeatable = torch.tensor(
         [i for i in repeatable_tokens or () if i < target_vocab_size], dtype=torch.int64, device=idx.device
     )
+    if model.config.calendar_hazard and birthdate is None:
+        raise ValueError("A model with calendar_hazard needs each row's birthdate to place ages on the calendar")
 
     was_training = model.training
     model.eval()
@@ -170,6 +179,23 @@ def generate_trajectories(
     return idx.clone(), age.clone()
 
 
+def _draw_exponential(
+    logits: torch.Tensor, t_min: float, max_wait: float, generator: torch.Generator | None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Delphi's step: the next event from `softmax(logits)`, its wait from `Exponential(total rate)`.
+
+    Returns `(token, wait)`, the wait in continuous days.
+    """
+    next_token = torch.multinomial(torch.softmax(logits, dim=-1), num_samples=1, generator=generator).squeeze(-1)
+    log_total_rate = torch.logsumexp(logits, dim=-1)
+    log_rate = -torch.log(torch.exp(-log_total_rate) + t_min)
+    uniform = torch.rand(log_rate.shape, device=logits.device, generator=generator)
+    # Inverse CDF of Exponential(rate), evaluated as a product to avoid forming the
+    # rate itself, which overflows where the model predicts a very short wait.
+    wait = torch.clamp(-torch.log(uniform) * torch.exp(-log_rate), min=0.0, max=max_wait)
+    return next_token, wait
+
+
 def _sample(
     model: Delphi,
     idx: torch.Tensor,
@@ -194,6 +220,8 @@ def _sample(
     Arguments are checked there. `lengths` counts the real tokens in each row of `idx`.
     """
     B, T = idx.shape
+    hazard_bins = model.config.hazard_bins
+    bins = None if hazard_bins is None else bin_bounds(hazard_bins, device=idx.device)
     # Capped at the model's context, which the loop below refuses to run past. Checked
     # there rather than here so that trajectories which terminate early are unaffected
     # by a generous `max_new_tokens`.
@@ -222,10 +250,9 @@ def _sample(
         if step == 0:
             # Prefill with the whole prompt, padding included; it lies ahead of every
             # real event, so no real query can see it.
-            logits = model(
+            out = model(
                 idx, age=age, birthdate=birthdate, input_pos=torch.arange(T, device=idx.device), input_pos_maxp1=T
             )
-            logits = logits[rows, pos - 1]
         else:
             input_pos_maxp1 = int(pos.max())
             if input_pos_maxp1 > model.max_seq_length:
@@ -233,44 +260,51 @@ def _sample(
                     f"Cannot forward sequence of length {input_pos_maxp1}, max seq length is only {model.max_seq_length}."
                 )
             input_pos = (pos - 1)[:, None]
-            logits = model(
+            out = model(
                 out_idx.gather(1, input_pos),
                 age=out_age.gather(1, input_pos),
                 birthdate=birthdate,
                 input_pos=input_pos,
                 input_pos_maxp1=input_pos_maxp1,
-            )[:, -1]
-        vocab_width = logits.size(-1)
-        logits = logits[..., :target_vocab_size].float()
+            )
+        logits, log_calendar = out if isinstance(out, HazardOutput) else (out, None)
+        logits = logits[rows, pos - 1] if step == 0 else logits[:, -1]
+        if bins is None:
+            logits = logits[..., :target_vocab_size].float()
+        else:
+            # One row of log hazards per bin, each over the `target_vocab_size` events.
+            logits = logits.float().reshape(B, len(hazard_bins) + 1, target_vocab_size)
+        blocked = torch.zeros(B, target_vocab_size, dtype=torch.bool, device=logits.device)
         if ignored.numel():
-            logits.index_fill_(-1, ignored, -torch.inf)
+            blocked.index_fill_(-1, ignored, True)
         if no_repeat:
             # Also hits the padding of each row, which only ever holds `pad_id`.
             # Built over the whole vocabulary: the prompt may hold ids past `target_vocab_size`.
-            seen = torch.zeros(B, vocab_width, dtype=torch.bool, device=logits.device)
+            seen = torch.zeros(B, model.config.padded_vocab_size, dtype=torch.bool, device=logits.device)
             seen = seen.scatter_(-1, out_idx, True)[:, :target_vocab_size]
             if repeatable.numel():
                 seen.index_fill_(-1, repeatable, False)
-            logits.masked_fill_(seen, -torch.inf)
+            blocked |= seen
+        logits = logits.masked_fill(blocked if bins is None else blocked[:, None], -torch.inf)
 
         # Every admissible event has been used up: nothing left to sample.
-        done = done | torch.isinf(logits).all(-1)
+        done = done | torch.isinf(logits).flatten(1).all(-1)
         # Keep the softmax and the logsumexp well defined for rows we are discarding.
-        logits = torch.where(done[:, None], torch.zeros_like(logits), logits)
+        logits = torch.where(done.view(B, *(1,) * (logits.dim() - 1)), torch.zeros_like(logits), logits)
 
-        next_token = torch.multinomial(torch.softmax(logits, dim=-1), num_samples=1, generator=generator).squeeze(-1)
-
-        log_total_rate = torch.logsumexp(logits, dim=-1)
-        log_rate = -torch.log(torch.exp(-log_total_rate) + t_min)
-        uniform = torch.rand(log_rate.shape, device=logits.device, generator=generator)
-        # Inverse CDF of Exponential(rate), evaluated as a product to avoid forming the
-        # rate itself, which overflows where the model predicts a very short wait.
-        wait = torch.clamp(-torch.log(uniform) * torch.exp(-log_rate), min=0.0, max=max_wait)
-        if not age.is_floating_point():
-            # Rounded, not truncated. Ages are integer days, and truncation would shave
-            # up to a day off every single step, so trajectories would drift steadily
-            # too fast over the dozens of events in a lifetime.
-            wait = wait.round()
+        if bins is None:
+            next_token, wait = _draw_exponential(logits, t_min, max_wait, generator)
+            if not age.is_floating_point():
+                # Rounded, not truncated. Ages are integer days, and truncation would shave
+                # up to a day off every single step, so trajectories would drift steadily
+                # too fast over the dozens of events in a lifetime.
+                wait = wait.round()
+        else:
+            # Whole days, and so the age of a sampled event is exact.
+            last_day = (last_age.round() if last_age.is_floating_point() else last_age).to(torch.int64)
+            start_day = last_day if birthdate is None else last_day + birthdate.to(torch.int64)
+            days, next_token = sample_piecewise(logits, start_day, bins, log_calendar, int(max_wait), generator)
+            wait = days.to(age.dtype)
         next_age = last_age + wait.to(age.dtype)
 
         active = ~done

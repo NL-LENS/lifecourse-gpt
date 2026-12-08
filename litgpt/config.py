@@ -169,6 +169,17 @@ class Config:
     # places last, and any padding up to `padded_vocab_size` -- can be read but never occur.
     # `None` means `vocab_size`. `litgpt.pretrain` sets it from a life-events data module.
     target_vocab_size: int | None = None
+    # Time-to-event model. `None` keeps Delphi's: one constant rate per event type until the
+    # next token, so an exponential waiting time. A list makes the rates piecewise constant
+    # over the days since the last token instead, with one log hazard per event type and bin
+    # from the head. It holds the first day of every bin but the first, which starts on day 1:
+    # `[8, 31]` gives days 1-7, 8-30 and 31 onwards; `[]` a single bin. See
+    # `litgpt.life_events.delphi.loss.chunked_piecewise_hazard_nll`.
+    hazard_bins: list[int] | None = None
+    # Multiply each event type's hazard by a learned day-of-year profile, shared by all
+    # persons, so that events can follow the calendar: a record every January 1st, say.
+    # Needs `hazard_bins`. See `litgpt.life_events.delphi.hazard.CalendarHazard`.
+    calendar_hazard: bool = False
 
     def __post_init__(self):
         if self.head_size is None:
@@ -345,6 +356,8 @@ configs = [
         # Extensions beyond Delphi, see `Config`.
         calendar_encoding=False,
         time_rope=False,
+        hazard_bins=None,
+        calendar_hazard=False,
     ),
 ]
 

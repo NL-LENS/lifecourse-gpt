@@ -5,7 +5,8 @@ Adapted from https://github.com/gerstung-lab/Delphi/blob/main/model.py under the
 license. Relative to `litgpt.model.GPT` it adds two things to the input embedding -- a
 sinusoidal encoding of each event's age and a dropout over whole event embeddings --
 and trains under the competing-risks likelihood in `loss.py` instead of plain cross
-entropy. Everything else (blocks, attention, head) is the stock GPT.
+entropy. Everything else (blocks, attention, head) is the stock GPT, unless
+`config.hazard_bins` asks for piecewise-constant hazards, which widen the head.
 
 Two optional extensions go beyond Delphi, both off by default. `CalendarEncoding` adds
 each event's calendar date to the input embedding (`config.calendar_encoding`), and
@@ -15,12 +16,14 @@ each event's calendar date to the input embedding (`config.calendar_encoding`), 
 
 import math
 import warnings
+from typing import NamedTuple
 
 import torch
 import torch.nn as nn
 
 from litgpt.config import Config
-from litgpt.life_events.delphi.loss import chunked_cross_entropy_exp_waiting_time
+from litgpt.life_events.delphi.hazard import CalendarHazard
+from litgpt.life_events.delphi.loss import chunked_cross_entropy_exp_waiting_time, chunked_piecewise_hazard_nll
 from litgpt.model import GPT
 
 __all__ = [
@@ -29,6 +32,7 @@ __all__ = [
     "AgeEncoding",
     "CalendarEncoding",
     "Delphi",
+    "HazardOutput",
     "time_of_year",
     "time_rope_cache",
 ]
@@ -173,12 +177,44 @@ def time_rope_cache(
     return torch.cos(angles), torch.sin(angles)
 
 
+class HazardOutput(NamedTuple):
+    """What `Delphi.forward` returns with `config.hazard_bins` set, in place of logits."""
+
+    log_hazard: torch.Tensor | list[torch.Tensor]
+    """Log hazard per day of each event type in each bin, shape `(B, T, n_bins * target_vocab_size)`,
+    bin-major: entry `b * target_vocab_size + k` is type `k` in bin `b`. A list of chunks
+    with `lm_head_chunk_size > 0`."""
+    log_calendar: torch.Tensor | None
+    """The calendar profiles, shape `(target_vocab_size, 366)`, or `None` without `config.calendar_hazard`."""
+
+
+def _check_hazard_config(config: Config) -> None:
+    if config.hazard_bins is None:
+        if config.calendar_hazard:
+            raise ValueError("calendar_hazard needs hazard_bins: the calendar term multiplies piecewise hazards")
+        return
+    bins = list(config.hazard_bins)
+    if not all(isinstance(edge, int) for edge in bins) or any(b <= a for a, b in zip([1, *bins], bins)):
+        raise ValueError(f"hazard_bins must be strictly increasing whole days after day 1, got {bins}")
+    if config.t_min > 0:
+        raise ValueError(
+            "t_min caps the exponential waiting time's rate and has no meaning with hazard_bins, whose "
+            "likelihood is over whole days; set it to 0"
+        )
+
+
 class Delphi(GPT):
     """Age-conditioned GPT over event tokens.
 
     Select it with `model_class_name="Delphi"` in the model config, as `delphi-2m` does.
     Pair it with `litgpt.life_events.delphi.data.DelphiLifeEvents`, whose batches carry
     exactly the keys `model_inputs` and `compute_loss` read.
+
+    By default the head gives one log rate per vocabulary entry, as in a language model,
+    and the waiting time is exponential. With `config.hazard_bins` it gives one log hazard
+    per possible event type and bin of days since the last token instead, and with
+    `config.calendar_hazard` the model also learns a day-of-year profile per type.
+    `forward` then returns a `HazardOutput`. See `litgpt.life_events.delphi.hazard`.
     """
 
     def __init__(self, config: Config) -> None:
@@ -206,6 +242,23 @@ class Delphi(GPT):
         if config.calendar_encoding:
             self.transformer.wce = CalendarEncoding(config)
         self.transformer.token_drop = nn.Dropout(config.token_dropout)
+        _check_hazard_config(config)
+        if config.hazard_bins is not None:
+            # Only events that can occur get a hazard, so the head is no longer the vocabulary's size.
+            n_bins = len(config.hazard_bins) + 1
+            self.lm_head = nn.Linear(config.n_embd, n_bins * config.target_vocab_size, bias=config.lm_head_bias)
+        self.calendar = CalendarHazard(config.target_vocab_size) if config.calendar_hazard else None
+
+    def forward(self, idx: torch.Tensor, *args, **kwargs) -> torch.Tensor | list[torch.Tensor] | HazardOutput:
+        """`GPT.forward`, with the calendar profiles alongside the head's output when there are hazard bins.
+
+        The profiles leave through `forward` rather than being read off the module by
+        `compute_loss`: under FSDP, parameters are only whole during the forward pass.
+        """
+        out = super().forward(idx, *args, **kwargs)
+        if self.config.hazard_bins is None:
+            return out
+        return HazardOutput(out, None if self.calendar is None else self.calendar())
 
     def embed(
         self, idx: torch.Tensor, age: torch.Tensor | None = None, birthdate: torch.Tensor | None = None
@@ -268,14 +321,30 @@ class Delphi(GPT):
 
     @staticmethod
     def compute_loss(
-        logits: torch.Tensor | list[torch.Tensor], batch: dict[str, torch.Tensor], config: Config
+        logits: torch.Tensor | list[torch.Tensor] | HazardOutput, batch: dict[str, torch.Tensor], config: Config
     ) -> dict[str, torch.Tensor]:
         """`loss` is the sum of `loss_ce` and `loss_dt` with equal weight.
 
         That is not a tunable trade-off: the sum is exactly the negative log-likelihood of
         the competing-risks process, factored into which event occurs and when. Any other
-        weighting stops being a likelihood. See `chunked_cross_entropy_exp_waiting_time`.
+        weighting stops being a likelihood. See `chunked_cross_entropy_exp_waiting_time`,
+        and `chunked_piecewise_hazard_nll` with `config.hazard_bins`.
         """
+        if config.hazard_bins is not None:
+            if not isinstance(logits, HazardOutput):
+                raise TypeError(f"With hazard_bins the model returns a HazardOutput, got {type(logits).__name__}")
+            losses = chunked_piecewise_hazard_nll(
+                logits.log_hazard,
+                age=batch["age"],
+                targets=batch["targets"],
+                targets_age=batch["targets_age"],
+                pad_mask=batch["pad_mask"],
+                hazard_bins=config.hazard_bins,
+                attn_mask=batch.get("attn_mask"),
+                log_calendar=logits.log_calendar,
+                birthdate=batch.get("birthdate"),
+            )
+            return {"loss": losses["loss_ce"] + losses["loss_dt"], **losses}
         losses = chunked_cross_entropy_exp_waiting_time(
             logits,
             age=batch["age"],
@@ -290,9 +359,9 @@ class Delphi(GPT):
 
     @staticmethod
     def example_batch(batch_size: int, seq_length: int, config: Config) -> dict[str, torch.Tensor]:
-        # Ages feed the age encoding, the tie mask and both loss terms, so all three have
-        # to be present for a FLOP count to reflect the real step. The values are
-        # irrelevant on a meta device; only shapes and dtypes are.
+        # Ages feed the age encoding, the tie mask and both loss terms, and birthdates the
+        # calendar term, so all have to be present for a FLOP count to reflect the real
+        # step. The values are irrelevant on a meta device; only shapes and dtypes are.
         x = torch.randint(0, 1, (batch_size, seq_length))
         age = torch.zeros_like(x)
         return {

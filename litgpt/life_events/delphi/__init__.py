@@ -9,18 +9,22 @@ Adapted from https://github.com/gerstung-lab/Delphi under the MIT License.
 
 from litgpt.life_events.delphi.data import DelphiDataset, DelphiLifeEvents, delphi_collate_fn
 from litgpt.life_events.delphi.generate import generate_trajectories
-from litgpt.life_events.delphi.loss import chunked_cross_entropy_exp_waiting_time
+from litgpt.life_events.delphi.hazard import CalendarHazard
+from litgpt.life_events.delphi.loss import chunked_cross_entropy_exp_waiting_time, chunked_piecewise_hazard_nll
 from litgpt.life_events.delphi.mask import build_tie_mask, last_visible_index
-from litgpt.life_events.delphi.model import AgeEncoding, CalendarEncoding, Delphi, time_rope_cache
+from litgpt.life_events.delphi.model import AgeEncoding, CalendarEncoding, Delphi, HazardOutput, time_rope_cache
 
 __all__ = [
     "AgeEncoding",
     "CalendarEncoding",
+    "CalendarHazard",
     "Delphi",
     "DelphiDataset",
     "DelphiLifeEvents",
     "build_tie_mask",
+    "HazardOutput",
     "chunked_cross_entropy_exp_waiting_time",
+    "chunked_piecewise_hazard_nll",
     "delphi_collate_fn",
     "generate_trajectories",
     "last_visible_index",

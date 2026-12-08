@@ -79,6 +79,21 @@ targets and are shuffled in training (`shuffle_statics`). The model's `target_vo
 vocabulary without the static tokens: only those logits count as event rates, in the loss and when
 sampling, so static tokens never add to the total event rate and `litgpt generate` never samples them.
 
+Events that have to be predicted can still be regular in time. Delphi's model gives each event
+type one constant rate until the next event, so it cannot express "about a year after the last
+one", let alone "on January 1st". Two model options relax that (see
+`docs/waiting_time_losses.md`):
+
+```bash
+--model_config.hazard_bins "[8, 31, 92, 183, 366, 731, 1827, 3653]" --model_config.calendar_hazard true
+```
+
+`hazard_bins` makes each rate piecewise constant over the days since the last event, in bins that
+start on day 1 and on each day listed. `calendar_hazard` also multiplies each event type's rate by a
+learned day-of-year profile, which needs each person's birthdate to place ages on the calendar: the
+batches carry it, and `litgpt generate` passes it on. The likelihood is then that of the day an
+event falls on, and `litgpt generate` samples whole days from it.
+
 A sequence longer than the context (`max_seq_length` events, less the static tokens) is cut into
 windows, each a training item of its own (`data.init_args.select: tile`, the default). Consecutive
 windows share one event, which is the last target of one window and the first input of the next.
@@ -169,7 +184,8 @@ litgpt/life_events/
     data.py              # DelphiLifeEvents: <no_event> insertion, windowing, shift, tie-mask collate
     model.py             # Delphi(GPT): age encoding + token dropout, optional calendar encoding + time RoPE
     mask.py              # build_tie_mask, last_visible_index
-    loss.py              # competing-risks likelihood (loss_ce + loss_dt)
+    loss.py              # competing-risks likelihoods (loss_ce + loss_dt)
+    hazard.py            # piecewise-constant hazards, the calendar term and their sampler
     generate.py          # generate_trajectories
 ```
 
