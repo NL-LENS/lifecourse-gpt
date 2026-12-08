@@ -22,6 +22,7 @@ birthdate plus an age.
 
 import math
 from collections.abc import Sequence
+from typing import NamedTuple
 
 import torch
 import torch.nn as nn
@@ -29,8 +30,10 @@ import torch.nn as nn
 __all__ = [
     "CALENDAR_SCALE",
     "CalendarHazard",
+    "CalendarSums",
     "bin_bounds",
     "calendar_exposure",
+    "calendar_sums",
     "civil_date",
     "cumulative_hazard",
     "day_log_hazard",
@@ -54,7 +57,6 @@ is a learning rate multiplier for it alone, which the optimizer setup need not k
 
 _OPEN_END = 2**40
 """Last day of the open-ended last bin: later than any wait, small enough to add a date to."""
-_TINY = torch.finfo(torch.float32).tiny
 
 
 def civil_date(days: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -141,72 +143,151 @@ def bin_bounds(hazard_bins: Sequence[int], device: torch.device | None = None) -
     return first, last
 
 
-def calendar_exposure(log_calendar: torch.Tensor, first_day: torch.Tensor, last_day: torch.Tensor) -> torch.Tensor:
+def _profile_sums(profile: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """What sums of a day-of-year profile over stretches of days are made of.
+
+    Args:
+        profile: `exp(s)`, shape `(..., 366)`: one profile per type, or per row.
+
+    Returns:
+        `(prefix, per_year)`. `prefix[..., j]` is the sum over the slots before `j`, shape
+        `(..., 367)`. `per_year` holds the sums over a leap year, over a common year and over
+        February 29th, shape `(..., 3)`, in the order `_year_position` counts them.
+    """
+    prefix = torch.nn.functional.pad(profile.cumsum(-1), (1, 0))
+    feb_29 = profile[..., FEB_29]
+    return prefix, torch.stack([prefix[..., -1], prefix[..., -1] - feb_29, feb_29], dim=-1)
+
+
+def _year_position(day: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Where calendar days fall, in terms a profile can be summed in.
+
+    Returns:
+        `(slot, position)`. `slot` is the day-of-year slot of each day, int64 of the shape of
+        `day`. `position` has shape `day.shape + (3,)`: the leap years and the common years
+        before the day's year, counted from an arbitrary origin, and minus one if the year is
+        a common one past February 28th, which skips slot 59. With `prefix` and `per_year`
+        of a profile from `_profile_sums`, its sum over the days `first..stop - 1` is
+
+            dot(position(stop) - position(first), per_year) + prefix[slot(stop)] - prefix[slot(first)]
+
+        The positions are differenced as integers, so nothing large is subtracted from
+        anything large but within one year.
+    """
+    year, slot = civil_date(day)
+    leaps = _leap_years_before(year)
+    skipped = ~_is_leap(year) & (slot > FEB_29)
+    return slot, torch.stack([leaps, year - leaps, -skipped.to(torch.int64)], dim=-1)
+
+
+class CalendarSums(NamedTuple):
+    """The calendar term, laid out for the sums over days that hazards need. See `calendar_sums`."""
+
+    log_profile: torch.Tensor
+    """`s` by slot, shape `(366, K)`."""
+    prefix: torch.Tensor
+    """`exp(s)` summed over the slots before each slot, shape `(367, K)`."""
+    per_year: torch.Tensor
+    """`exp(s)` summed over a leap year, a common year and February 29th, shape `(K, 3)`."""
+
+
+def calendar_sums(log_calendar: torch.Tensor | None) -> CalendarSums | None:
+    """Prepares the profiles for `cumulative_hazard`, `day_log_hazard` and `sample_piecewise`.
+
+    Once per batch: the loss calls those once per chunk of positions, and the tables are
+    as large as a chunk's hazards. Laid out by slot and contiguous, because they are looked
+    up by slot, and the rows of a transposed table are strided.
+
+    Args:
+        log_calendar: The profiles `s`, shape `(K, 366)`, as `CalendarHazard` returns them,
+            or `None` for no calendar term.
+
+    Returns:
+        The tables in float32, or `None` for `None`.
+    """
+    if log_calendar is None:
+        return None
+    log_calendar = log_calendar.float()
+    prefix, per_year = _profile_sums(log_calendar.exp())
+    return CalendarSums(log_calendar.T.contiguous(), prefix.T.contiguous(), per_year)
+
+
+def calendar_exposure(calendar: CalendarSums, first_day: torch.Tensor, last_day: torch.Tensor) -> torch.Tensor:
     """Sum of `exp(s_k)` over the calendar days `first_day..last_day`, both included.
 
     The integral of the calendar term over a stretch of days, which multiplies `exp(a)`
     in the cumulative hazard. Computed in closed form rather than day by day: each whole
     year adds the sum over its slots, a common year skipping February 29th, and the part
-    years at either end come from prefix sums over the slots. Year counts are integers, so
-    nothing large is subtracted from anything large except within a single year.
+    years at either end come from prefix sums over the slots. See `_year_position`.
 
     Args:
-        log_calendar: The profiles `s`, shape `(K, 366)`, as `CalendarHazard` returns them.
+        calendar: `calendar_sums` of the profiles.
         first_day: Calendar days, int64 of any shape.
         last_day: Calendar days, int64 of the same shape.
 
     Returns:
         Shape `first_day.shape + (K,)`, float32. Zero where `last_day < first_day`.
     """
-    profile = log_calendar.float().exp()
-    # `prefix[:, j]` is the sum over the slots before `j` in a leap year.
-    prefix = torch.nn.functional.pad(profile.cumsum(-1), (1, 0)).T  # (367, K)
-    feb_29 = profile[:, FEB_29]
-    leap_year, common_year = prefix[-1], prefix[-1] - feb_29
-
-    def before(day: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """The year of `day` and the sum over that year's days before it."""
-        year, slot = civil_date(day)
-        skipped = (~_is_leap(year) & (slot > FEB_29)).unsqueeze(-1)
-        return year, prefix[slot] - torch.where(skipped, feb_29, 0.0)
-
-    start_year, start_part = before(first_day)
-    stop_year, stop_part = before(last_day + 1)
-    n_leap = _leap_years_before(stop_year) - _leap_years_before(start_year)
-    n_common = stop_year - start_year - n_leap
-    whole = n_leap.unsqueeze(-1) * leap_year + n_common.unsqueeze(-1) * common_year
-    total = (whole + stop_part - start_part).clamp(min=0.0)
+    slot, position = _year_position(torch.stack([first_day, last_day + 1], dim=-1))
+    whole = position.diff(dim=-2).squeeze(-2).to(calendar.per_year.dtype) @ calendar.per_year.T
+    total = (whole + calendar.prefix[slot].diff(dim=-2).squeeze(-2)).clamp(min=0.0)
     return torch.where((last_day >= first_day).unsqueeze(-1), total, 0.0)
+
+
+def _bin_edges(first: torch.Tensor, stop: torch.Tensor) -> torch.Tensor:
+    """Edges of the bins cut short before elapsed day `stop`.
+
+    Args:
+        first: The first day of each bin, as `bin_bounds` gives it.
+        stop: Elapsed days, at least 1, int64 of shape `(N,)`.
+
+    Returns:
+        Shape `(N, nb + 1)`, non-decreasing: bin `b` holds the days `edges[:, b]` to
+        `edges[:, b + 1] - 1`, none if they are equal.
+    """
+    stop = stop.unsqueeze(-1)
+    return torch.cat([torch.minimum(first, stop), stop], dim=-1)
 
 
 def _bin_totals(
     log_hazard: torch.Tensor,
     start_day: torch.Tensor,
-    first: torch.Tensor,
-    last: torch.Tensor,
-    log_calendar: torch.Tensor | None,
+    edges: torch.Tensor,
+    calendar: CalendarSums | None,
 ) -> torch.Tensor:
-    """Hazard summed over all types and over elapsed days `first..last` of each bin.
+    """Hazard summed over all types and over the elapsed days of each bin.
+
+    With a calendar term, the sum of type `k` over a bin is `exp(a_k)` times its profile
+    summed over the bin's days, `calendar_exposure`. That differs between types, but only
+    in the parts of years at either end: whole years add the same sum per type each. So
+    the whole years are dot products of `exp(a)` with the sums per year, and only the
+    parts of years need the profile of each type, looked up at each edge once. The sum is
+    over the types alone, never over days, so it costs the same for a bin of years as for
+    one of days.
 
     Args:
         log_hazard: `a`, shape `(N, nb, K)`.
-        start_day: Calendar day of the last token, shape `(N,)`.
-        first, last: Elapsed days, broadcastable to `(N, nb)`.
-        log_calendar: The profiles, shape `(K, 366)`, or `None` for none.
+        start_day: Calendar day of the last token, int64 of shape `(N,)`. Ignored without
+            a calendar term.
+        edges: From `_bin_edges`, shape `(N, nb + 1)`.
+        calendar: `calendar_sums` of the profiles, or `None` for none.
 
     Returns:
         Shape `(N, nb)`.
     """
-    first, last = torch.broadcast_tensors(first, last)
-    if log_calendar is None:
-        exposure = (last - first + 1).clamp(min=0).to(log_hazard.dtype).unsqueeze(-1)
-    else:
-        start_day = start_day.unsqueeze(-1)
-        exposure = calendar_exposure(log_calendar, start_day + first, start_day + last)
-    # Summed as `exp(a + log(exposure))` rather than `exp(a) * exposure`: a large `a` on an
-    # empty stretch would give `inf * 0`, and a NaN gradient even where it is masked out.
-    log_terms = log_hazard + exposure.clamp(min=_TINY).log()
-    return torch.where(exposure > 0, log_terms, -torch.inf).exp().sum(-1)
+    days = edges.diff(dim=-1)
+    # Empty bins are masked rather than multiplied by an exposure of zero: a large `a`
+    # would give `inf * 0`, and a NaN gradient even where it is masked out. By adding
+    # `-inf` rather than by `masked_fill`, whose backward pass costs another pass over
+    # the hazards: an addition passes the gradient on as it is.
+    empty = torch.where(days == 0, -torch.inf, 0.0).to(log_hazard.dtype)
+    rate = (log_hazard + empty.unsqueeze(-1)).exp()
+    if calendar is None:
+        return rate.sum(-1) * days.to(rate.dtype)
+    slot, position = _year_position(start_day.unsqueeze(-1) + edges)
+    whole = ((rate @ calendar.per_year) * position.diff(dim=-2).to(rate.dtype)).sum(-1)
+    part = calendar.prefix[slot[:, 1:]] - calendar.prefix[slot[:, :-1]]  # (N, nb, K)
+    return (whole + (rate * part).sum(-1)).clamp(min=0.0)
 
 
 def cumulative_hazard(
@@ -214,7 +295,7 @@ def cumulative_hazard(
     start_day: torch.Tensor,
     n_days: torch.Tensor,
     bins: tuple[torch.Tensor, torch.Tensor],
-    log_calendar: torch.Tensor | None = None,
+    calendar: CalendarSums | None = None,
 ) -> torch.Tensor:
     """`H(n)`, the hazard of all types summed over elapsed days `1..n`.
 
@@ -224,13 +305,12 @@ def cumulative_hazard(
             a calendar term.
         n_days: `n`, int64 of shape `(N,)`. `0` gives `0`.
         bins: `bin_bounds(config.hazard_bins)`.
-        log_calendar: The profiles, shape `(K, 366)`, or `None` for none.
+        calendar: `calendar_sums` of the profiles, or `None` for none.
 
     Returns:
         Shape `(N,)`.
     """
-    first, last = bins
-    return _bin_totals(log_hazard, start_day, first, torch.minimum(last, n_days.unsqueeze(-1)), log_calendar).sum(-1)
+    return _bin_totals(log_hazard, start_day, _bin_edges(bins[0], n_days + 1), calendar).sum(-1)
 
 
 def _bin_of(day: torch.Tensor, first: torch.Tensor) -> torch.Tensor:
@@ -244,7 +324,7 @@ def day_log_hazard(
     start_day: torch.Tensor,
     day: torch.Tensor,
     bins: tuple[torch.Tensor, torch.Tensor],
-    log_calendar: torch.Tensor | None = None,
+    calendar: CalendarSums | None = None,
 ) -> torch.Tensor:
     """`log h_{k,day}`, the log hazard of each type on elapsed day `day`.
 
@@ -253,16 +333,16 @@ def day_log_hazard(
         start_day: Calendar day of the last token, int64 of shape `(N,)`.
         day: Elapsed day, at least 1, int64 of shape `(N,)`.
         bins: `bin_bounds(config.hazard_bins)`.
-        log_calendar: The profiles, shape `(K, 366)`, or `None` for none.
+        calendar: `calendar_sums` of the profiles, or `None` for none.
 
     Returns:
         Shape `(N, K)`.
     """
     index = _bin_of(day, bins[0])
     out = log_hazard.gather(1, index[:, None, None].expand(-1, 1, log_hazard.size(-1))).squeeze(1)
-    if log_calendar is not None:
+    if calendar is not None:
         _, slot = civil_date(start_day + day)
-        out = out + log_calendar.float().T[slot]
+        out = out + calendar.log_profile[slot]
     return out
 
 
@@ -285,7 +365,7 @@ def sample_piecewise(
     log_hazard: torch.Tensor,
     start_day: torch.Tensor,
     bins: tuple[torch.Tensor, torch.Tensor],
-    log_calendar: torch.Tensor | None,
+    calendar: CalendarSums | None,
     max_wait: int,
     generator: torch.Generator | None = None,
     exp_draw: torch.Tensor | None = None,
@@ -298,7 +378,10 @@ def sample_piecewise(
     `chunked_piecewise_hazard_nll` fits, exactly.
 
     The bin holding `n` is found from the totals of whole bins, then `n` within it by a
-    binary search over days, of fixed length so that no step waits on the device.
+    binary search over days, of fixed length so that no step waits on the device. Within
+    the bin, only the total over types matters: one rate without a calendar term, and with
+    one, one total per day of the year, the bin's rates times the profiles. The search then
+    sums that over days with no further work per type.
 
     Args:
         log_hazard: `a`, shape `(B, nb, K)`. `-inf` for types that cannot occur; every row
@@ -306,7 +389,7 @@ def sample_piecewise(
         start_day: Calendar day of the last token, int64 of shape `(B,)`. Ignored without
             a calendar term.
         bins: `bin_bounds(config.hazard_bins)`.
-        log_calendar: The profiles, shape `(K, 366)`, or `None` for none.
+        calendar: `calendar_sums` of the profiles, or `None` for none.
         max_wait: Latest elapsed day to search. A row whose hazard does not add up to its
             draw by then gets this day.
         generator: Optional RNG.
@@ -322,31 +405,45 @@ def sample_piecewise(
     if exp_draw is None:
         exp_draw = torch.empty(B, device=log_hazard.device).exponential_(generator=generator)
 
-    first, last = bins
-    last = last.clamp(max=max_wait)
-    totals = _bin_totals(log_hazard, start_day, first, last, log_calendar)
+    edges = _bin_edges(bins[0], torch.full((B,), max_wait + 1, dtype=torch.int64, device=log_hazard.device))
+    totals = _bin_totals(log_hazard, start_day, edges, calendar)
     cumulative = totals.cumsum(-1)
     # Totals are non-negative, so this counts the bins that end before the draw is reached.
     index = (cumulative < exp_draw.unsqueeze(-1)).sum(-1)
     reached = index < nb
     index = index.clamp(max=nb - 1)
     before = (cumulative - totals).gather(-1, index.unsqueeze(-1)).squeeze(-1)
-    bin_hazard = log_hazard.gather(1, index[:, None, None].expand(-1, 1, K))
-    bin_first = first[index]
+    rate = log_hazard.gather(1, index[:, None, None].expand(-1, 1, K)).squeeze(1).exp()
+    bin_first = edges.gather(-1, index.unsqueeze(-1)).squeeze(-1)
+    bin_last = (edges.gather(-1, index.unsqueeze(-1) + 1).squeeze(-1) - 1).clamp(min=bin_first)
 
-    low, high = bin_first, last[index].clamp(min=bin_first)
-    # Enough halvings for the widest bin. One device sync per step, not one per halving.
-    widest = int((last - first).max()) + 1
-    for _ in range(widest.bit_length()):
+    # `in_bin(stop)` is the hazard summed over the days `bin_first..stop - 1`.
+    if calendar is None:
+        daily = rate.sum(-1)
+
+        def in_bin(stop: torch.Tensor) -> torch.Tensor:
+            return (stop - bin_first).to(daily.dtype) * daily
+
+    else:
+        # Each row's total hazard on each day of the year, in place of a profile per type.
+        prefix, per_year = _profile_sums(rate @ calendar.log_profile.exp().T)
+        first_slot, first_position = _year_position(start_day + bin_first)
+        first_prefix = prefix.gather(-1, first_slot.unsqueeze(-1)).squeeze(-1)
+
+        def in_bin(stop: torch.Tensor) -> torch.Tensor:
+            slot, position = _year_position(start_day + stop)
+            whole = ((position - first_position).to(per_year.dtype) * per_year).sum(-1)
+            return whole + prefix.gather(-1, slot.unsqueeze(-1)).squeeze(-1) - first_prefix
+
+    # Enough halvings for the widest bin, which `max_wait` bounds: no step waits on the device.
+    low, high = bin_first, bin_last
+    for _ in range(max_wait.bit_length()):
         middle = (low + high) // 2
-        accumulated = before + _bin_totals(
-            bin_hazard, start_day, bin_first.unsqueeze(-1), middle.unsqueeze(-1), log_calendar
-        ).squeeze(-1)
-        crossed = accumulated >= exp_draw
+        crossed = before + in_bin(middle + 1) >= exp_draw
         high = torch.where(crossed, middle, high)
         low = torch.where(crossed, low, middle + 1)
     day = torch.where(reached, low, torch.full_like(low, max_wait))
 
-    log_h = day_log_hazard(log_hazard, start_day, day, bins, log_calendar)
+    log_h = day_log_hazard(log_hazard, start_day, day, bins, calendar)
     token = torch.multinomial(torch.softmax(log_h, dim=-1), num_samples=1, generator=generator).squeeze(-1)
     return day, token

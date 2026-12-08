@@ -5,7 +5,13 @@ from collections.abc import Sequence
 
 import torch
 
-from litgpt.life_events.delphi.hazard import bin_bounds, cumulative_hazard, day_log_hazard, log1mexp_exp
+from litgpt.life_events.delphi.hazard import (
+    bin_bounds,
+    calendar_sums,
+    cumulative_hazard,
+    day_log_hazard,
+    log1mexp_exp,
+)
 from litgpt.life_events.delphi.mask import last_visible_index
 
 __all__ = ["chunked_cross_entropy_exp_waiting_time", "chunked_piecewise_hazard_nll"]
@@ -215,6 +221,7 @@ def chunked_piecewise_hazard_nll(
     wait, start = wait.reshape(-1), start.reshape(-1)
     safe_targets = targets.clamp(min=0).unsqueeze(-1)
     bins = bin_bounds(hazard_bins, device=log_hazard.device)
+    calendar = calendar_sums(log_calendar)
 
     if chunk_size <= 0:
         chunk_size = max(log_hazard.size(0), 1)
@@ -229,8 +236,8 @@ def chunked_piecewise_hazard_nll(
     ):
         # float32 whatever the training precision: the hazard is summed over thousands of days.
         hazard_chunk = hazard_chunk.float()
-        survival = cumulative_hazard(hazard_chunk, start_chunk, wait_chunk - 1, bins, log_calendar)
-        day_hazard = day_log_hazard(hazard_chunk, start_chunk, wait_chunk, bins, log_calendar)
+        survival = cumulative_hazard(hazard_chunk, start_chunk, wait_chunk - 1, bins, calendar)
+        day_hazard = day_log_hazard(hazard_chunk, start_chunk, wait_chunk, bins, calendar)
         log_total = torch.logsumexp(day_hazard, dim=-1)
         target_hazard = day_hazard.gather(-1, target_chunk).squeeze(-1)
 

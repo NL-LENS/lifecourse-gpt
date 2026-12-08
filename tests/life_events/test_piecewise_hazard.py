@@ -19,6 +19,7 @@ from litgpt.life_events.delphi.hazard import (
     CalendarHazard,
     bin_bounds,
     calendar_exposure,
+    calendar_sums,
     civil_date,
     cumulative_hazard,
     log1mexp_exp,
@@ -117,7 +118,7 @@ def test_calendar_exposure_sums_the_profile_day_by_day(first, last):
     expected = sum(
         (log_calendar[:, _slot(d)].double().exp() for d in range(first, last + 1)), torch.zeros(3, dtype=torch.float64)
     )
-    got = calendar_exposure(log_calendar, torch.tensor([first]), torch.tensor([last]))[0]
+    got = calendar_exposure(calendar_sums(log_calendar), torch.tensor([first]), torch.tensor([last]))[0]
     torch.testing.assert_close(got.double(), expected, rtol=1e-5, atol=1e-3)
 
 
@@ -308,9 +309,10 @@ def test_sampled_day_is_the_first_to_reach_the_draw(with_calendar):
     draws = torch.empty(64).exponential_()
     draws[-1] = 1e6  # never reached
 
-    day, token = sample_piecewise(log_hazard, start, bins, log_calendar, max_wait, exp_draw=draws)
+    calendar = calendar_sums(log_calendar)
+    day, token = sample_piecewise(log_hazard, start, bins, calendar, max_wait, exp_draw=draws)
     for n in range(0, max_wait + 1, 97):
-        cumulative = cumulative_hazard(log_hazard, start, torch.full((64,), n), bins, log_calendar)
+        cumulative = cumulative_hazard(log_hazard, start, torch.full((64,), n), bins, calendar)
         # The day reaches the draw, the day before does not.
         assert ((cumulative >= draws) == (day <= n)).float().mean() > 0.98  # float32 rounding at the boundary
     assert day[-1] == max_wait and (day >= 1).all()
@@ -336,7 +338,7 @@ def test_sampled_days_and_types_follow_the_likelihood(with_calendar):
         log_hazard.expand(N, -1, -1),
         torch.full((N,), start),
         bins,
-        log_calendar,
+        calendar_sums(log_calendar),
         400,
         generator=torch.Generator().manual_seed(0),
     )

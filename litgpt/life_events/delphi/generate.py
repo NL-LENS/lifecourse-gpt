@@ -14,7 +14,7 @@ from collections.abc import Sequence
 import torch
 
 from litgpt.life_events.delphi.data import NO_EVENT_ID, PAD_AGE, PAD_ID
-from litgpt.life_events.delphi.hazard import bin_bounds, sample_piecewise
+from litgpt.life_events.delphi.hazard import bin_bounds, calendar_sums, sample_piecewise
 from litgpt.life_events.delphi.model import Delphi, HazardOutput
 
 __all__ = ["generate_trajectories"]
@@ -303,7 +303,8 @@ def _sample(
             # Whole days, and so the age of a sampled event is exact.
             last_day = (last_age.round() if last_age.is_floating_point() else last_age).to(torch.int64)
             start_day = last_day if birthdate is None else last_day + birthdate.to(torch.int64)
-            days, next_token = sample_piecewise(logits, start_day, bins, log_calendar, int(max_wait), generator)
+            calendar = calendar_sums(log_calendar)
+            days, next_token = sample_piecewise(logits, start_day, bins, calendar, int(max_wait), generator)
             wait = days.to(age.dtype)
         next_age = last_age + wait.to(age.dtype)
 
