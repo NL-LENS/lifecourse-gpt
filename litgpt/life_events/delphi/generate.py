@@ -59,9 +59,7 @@ def generate_trajectories(
     and never add to the total rate. They may still appear in the prompt.
 
     Past events are served from a KV cache, so each step only runs the newly sampled
-    event through the model. That is exact: ages enter through the input embedding and,
-    with `time_rope`, through the rotation of each token's own query and key, so the keys
-    and values of an event never change once it has been appended. The plain causal mask
+    event through the model. The plain causal mask
     of the cache is the right one because tie masking is deliberately absent here. The
     tie mask hides a token's own target, and at sampling time there is no target to
     leak. Any cache already set on `model` is cleared on the way out.
