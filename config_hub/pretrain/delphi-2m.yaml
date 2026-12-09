@@ -45,13 +45,6 @@ model_config:
   # `rotary_percentage: 1.0`, to make attention depend on the time between two events
   # (e.g. "8 years since school_start") by rotating queries and keys by age.
   time_rope: false
-  # Time-to-event model. null keeps Delphi's exponential waiting time. A list of days makes
-  # the hazards piecewise constant over the days since the last event, in bins starting on
-  # day 1 and on each day listed, e.g. [8, 31, 92, 183, 366, 731, 1827, 3653].
-  hazard_bins: null
-  # Multiply each event type's hazard by a learned day-of-year profile, so that events can
-  # fall on calendar dates. Needs hazard_bins.
-  calendar_hazard: false
 
 out_dir: out/pretrain/delphi-2m
 

@@ -3,10 +3,10 @@
 # Partially generated and refined with Claude Code (Opus 5.5).
 """Competing-risks hazards that are piecewise constant over days, with an optional calendar term.
 
-Delphi's head gives one constant rate per event type until the next token. With
-`config.hazard_bins` it gives one per type and per bin of days elapsed since the last
-token instead, and with `config.calendar_hazard` each is multiplied by a learned
-day-of-year profile of its type. On elapsed day `i >= 1` after a token on calendar day
+Delphi's head gives one constant rate per event type until the next token. The head of
+`PiecewiseHazardDelphi` gives one per type and per bin of days elapsed since the last
+token instead, with the bins of `config.hazard_bins`, and with `config.calendar_hazard`
+each is multiplied by a learned day-of-year profile of its type. On elapsed day `i >= 1` after a token on calendar day
 `t0`, type `k` then has the hazard
 
     log h_{k,i} = a_{b(i),k} + s_k(slot(t0 + i)),

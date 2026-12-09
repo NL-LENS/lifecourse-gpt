@@ -256,6 +256,16 @@ def test_pretrain_refuses_a_model_that_cannot_read_the_batches(tmp_path, dataset
         setup("delphi-2m", model_config=Config(n_layer=1, n_head=1, n_embd=4), data=data, out_dir=tmp_path / "out")
 
 
+def test_pretrain_accepts_a_subclass_of_the_model_the_batches_are_for(tmp_path, dataset):
+    """`PiecewiseHazardDelphi` reads the batches `DelphiLifeEvents` lays out for `Delphi`."""
+    from litgpt.config import Config
+    from litgpt.pretrain import setup
+
+    data = make_module(tmp_path, dataset)
+    config = Config.from_name("delphi-2m-piecewise", n_layer=1, n_head=1, n_embd=4)
+    setup("delphi-2m-piecewise", model_config=config, data=data, out_dir=tmp_path / "out", prepare_data_only=True)
+
+
 def test_delphi_only_accepts_age(tmp_path, dataset):
     """The 100-year no-event horizon and `AgeEncoding` are both about age, not calendar time."""
     assert DelphiLifeEvents.time_origins == ("birth",)

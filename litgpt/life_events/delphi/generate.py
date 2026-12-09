@@ -15,7 +15,7 @@ import torch
 
 from litgpt.life_events.delphi.data import NO_EVENT_ID, PAD_AGE, PAD_ID
 from litgpt.life_events.delphi.hazard import bin_bounds, calendar_sums, sample_piecewise
-from litgpt.life_events.delphi.model import Delphi, HazardOutput
+from litgpt.life_events.delphi.model import Delphi, HazardOutput, PiecewiseHazardDelphi
 
 __all__ = ["generate_trajectories"]
 
@@ -55,8 +55,8 @@ def generate_trajectories(
     to `t_min`, which caps the rate at `1 / t_min` and which the per-type form cannot
     express (the cap applies to the total rate, not to any individual one).
 
-    A model with `config.hazard_bins` has hazards that change with the days since the last
-    event, and with `config.calendar_hazard` with the date as well. Its next event falls on
+    A `PiecewiseHazardDelphi` has hazards that change with the days since the last event,
+    and with `config.calendar_hazard` with the date as well. Its next event falls on
     the first day whose cumulative hazard reaches an `Exponential(1)` draw, and its type is
     drawn in proportion to the hazards on that day; see `hazard.sample_piecewise`. Waits are
     whole days then, and `t_min` does not apply.
@@ -220,7 +220,8 @@ def _sample(
     Arguments are checked there. `lengths` counts the real tokens in each row of `idx`.
     """
     B, T = idx.shape
-    hazard_bins = model.config.hazard_bins
+    # The exponential step is Delphi's own; a subclass with hazard bins draws whole days.
+    hazard_bins = model.config.hazard_bins if isinstance(model, PiecewiseHazardDelphi) else None
     bins = None if hazard_bins is None else bin_bounds(hazard_bins, device=idx.device)
     # Capped at the model's context, which the loop below refuses to run past. Checked
     # there rather than here so that trajectories which terminate early are unaffected

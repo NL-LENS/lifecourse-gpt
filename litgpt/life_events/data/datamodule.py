@@ -138,8 +138,9 @@ class LifeEventsDataModule(DataModule):
     time_origins: ClassVar[tuple[str, ...] | None] = None
     """The `time_origin` values this module's model can read, or `None` for any."""
     model_class_name: ClassVar[str | None] = None
-    """The `Config.model_class_name` whose batch layout `collate_fn` produces, if only one
-    can read it. `litgpt.pretrain` refuses to pair this module with any other."""
+    """The `Config.model_class_name` whose batch layout `collate_fn` produces, if only that
+    class and its subclasses can read it. `litgpt.pretrain` refuses to pair this module with
+    any other."""
 
     def __post_init__(self) -> None:
         super().__init__()

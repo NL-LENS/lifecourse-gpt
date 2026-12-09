@@ -27,7 +27,7 @@ from litgpt.life_events.delphi.hazard import (
 )
 from litgpt.life_events.delphi.loss import chunked_piecewise_hazard_nll
 from litgpt.life_events.delphi.mask import build_tie_mask, last_visible_index
-from litgpt.life_events.delphi.model import Delphi, HazardOutput
+from litgpt.life_events.delphi.model import Delphi, HazardOutput, PiecewiseHazardDelphi
 from litgpt.model import model_class
 from litgpt.pretrain import _unpack_batch, forward_loss
 
@@ -50,7 +50,7 @@ def _slot(day: int) -> int:
 def _config(**kwargs):
     kwargs = (
         dict(
-            model_class_name="Delphi",
+            model_class_name="PiecewiseHazardDelphi",
             block_size=16,
             vocab_size=6,
             padded_vocab_size=6,
@@ -360,21 +360,31 @@ def test_sampled_days_and_types_follow_the_likelihood(with_calendar):
 
 
 def test_head_and_calendar_follow_the_config():
-    model = Delphi(_config())
+    model = PiecewiseHazardDelphi(_config())
     assert model.lm_head.out_features == 3 * 6 and model.calendar is None
     assert "calendar.weight" not in model.state_dict()
-    model = Delphi(_config(hazard_bins=[], calendar_hazard=True, target_vocab_size=4))
+    model = PiecewiseHazardDelphi(_config(hazard_bins=[], calendar_hazard=True, target_vocab_size=4))
     assert model.lm_head.out_features == 4 and model.calendar.weight.shape == (4, 366)
     out = model(torch.tensor([[2, 3]]), age=torch.tensor([[0, 10]]))
     assert isinstance(out, HazardOutput)
     assert out.log_hazard.shape == (1, 2, 4) and out.log_calendar.shape == (4, 366)
-    # Plain Delphi is untouched.
-    assert not isinstance(Delphi(_config(hazard_bins=None))(torch.tensor([[2]]), age=torch.tensor([[0]])), tuple)
+    # Delphi itself keeps its vocabulary-sized head and plain logits.
+    delphi = Delphi(_config(model_class_name="Delphi", hazard_bins=None))
+    assert delphi.lm_head.out_features == 6 and not hasattr(delphi, "calendar")
+    assert not isinstance(delphi(torch.tensor([[2]]), age=torch.tensor([[0]])), tuple)
+
+
+def test_the_classes_are_selected_by_name():
+    assert model_class(_config()) is PiecewiseHazardDelphi
+    assert model_class(Config.from_name("delphi-2m-piecewise")) is PiecewiseHazardDelphi
+    assert model_class(Config.from_name("delphi-2m")) is Delphi
+    assert issubclass(PiecewiseHazardDelphi, Delphi)
 
 
 @pytest.mark.parametrize(
     "kwargs, match",
     [
+        (dict(hazard_bins=None), "needs hazard_bins"),
         (dict(hazard_bins=None, calendar_hazard=True), "needs hazard_bins"),
         (dict(hazard_bins=[10, 10]), "strictly increasing"),
         (dict(hazard_bins=[1, 10]), "strictly increasing"),
@@ -383,15 +393,24 @@ def test_head_and_calendar_follow_the_config():
 )
 def test_bad_hazard_configs_are_rejected(kwargs, match):
     with pytest.raises(ValueError, match=match):
-        Delphi(_config(**kwargs))
+        PiecewiseHazardDelphi(_config(**kwargs))
+
+
+@pytest.mark.parametrize(
+    "kwargs", [dict(hazard_bins=[]), dict(hazard_bins=[8, 31]), dict(hazard_bins=None, calendar_hazard=True)]
+)
+def test_delphi_rejects_the_piecewise_options(kwargs):
+    """A checkpoint labelled Delphi is always trained under Delphi's exponential waiting time."""
+    with pytest.raises(ValueError, match="PiecewiseHazardDelphi"):
+        Delphi(_config(model_class_name="Delphi", **kwargs))
 
 
 @pytest.mark.parametrize("calendar_hazard", [False, True])
 def test_forward_loss_and_flop_measurement(calendar_hazard):
     config = _config(calendar_hazard=calendar_hazard)
     torch.manual_seed(0)
-    model = Delphi(config)
-    example = Delphi.example_batch(2, 8, config)
+    model = PiecewiseHazardDelphi(config)
+    example = PiecewiseHazardDelphi.example_batch(2, 8, config)
     example["targets_age"] = example["age"] + 1
     losses = forward_loss(model, example)
     assert set(losses) == {"loss", "loss_ce", "loss_dt"} and torch.isfinite(losses["loss"])
@@ -416,7 +435,7 @@ def test_training_batches_reach_the_calendar(tmp_path, dataset):
         calendar_hazard=True,
     )
     torch.manual_seed(0)
-    model = Delphi(config)
+    model = PiecewiseHazardDelphi(config)
     with torch.no_grad():
         model.calendar.weight.normal_(0.0, 1.0 / model.calendar.scale)  # a flat profile ignores dates
     batch = _unpack_batch(next(iter(data.train_dataloader())), model.max_seq_length)
@@ -429,7 +448,7 @@ def test_training_batches_reach_the_calendar(tmp_path, dataset):
 
 def test_kv_cache_matches_full_forward():
     torch.manual_seed(0)
-    model = Delphi(_config(calendar_hazard=True)).eval()
+    model = PiecewiseHazardDelphi(_config(calendar_hazard=True)).eval()
     model.apply(model._init_weights)
     idx = torch.randint(1, 6, (2, 10))
     age = torch.randint(0, 30_000, (2, 10)).sort(dim=1).values
@@ -452,7 +471,7 @@ def test_kv_cache_matches_full_forward():
 
 def _fixed_model(log_hazards, calendar_weights=None, **config_kwargs):
     """A model whose head ignores its input: `log_hazards` per bin and type, flattened bin-major."""
-    model = Delphi(_config(lm_head_bias=True, **config_kwargs))
+    model = PiecewiseHazardDelphi(_config(lm_head_bias=True, **config_kwargs))
     with torch.no_grad():
         model.lm_head.weight.zero_()
         model.lm_head.bias.copy_(torch.tensor(log_hazards, dtype=torch.float32).flatten())
@@ -489,7 +508,7 @@ def test_generated_events_fall_on_the_calendar_date():
 
 def test_no_repeat_and_ignored_tokens_hold_with_bins():
     torch.manual_seed(0)
-    model = Delphi(_config())
+    model = PiecewiseHazardDelphi(_config())
     model.apply(model._init_weights)
     idx, age = torch.tensor([[2, 3]]), torch.tensor([[0, 100]])
     new_idx, new_age = generate_trajectories(
@@ -516,7 +535,8 @@ def test_generate_cli_with_calendar_hazard(tmp_path, dataset):
 
     from .test_generate_cli import _checkpoint
 
-    checkpoint_dir, _ = _checkpoint(tmp_path, dataset, config_kwargs=dict(hazard_bins=[30, 365], calendar_hazard=True))
+    config_kwargs = dict(model_class_name="PiecewiseHazardDelphi", hazard_bins=[30, 365], calendar_hazard=True)
+    checkpoint_dir, _ = _checkpoint(tmp_path, dataset, config_kwargs=config_kwargs)
     out_path = tmp_path / "trajectories.parquet"
     generate(checkpoint_dir, out_path=out_path, split="all", num_samples=2, max_new_tokens=4, max_age=100)
     rows = pq.read_table(out_path).to_pylist()

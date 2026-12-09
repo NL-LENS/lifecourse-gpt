@@ -123,14 +123,15 @@ def setup(
     data = DelphiLifeEvents() if data is None else data
 
     config = Config.from_name(model_name) if model_config is None else model_config
-    # A data module whose batches only one architecture can read says so. Checked up
-    # front because the mismatch is otherwise silent: `--model_config.*` replaces the
-    # named config wholesale, `model_class_name` included, and a plain GPT will happily
-    # fit cross entropy to a batch laid out for a different likelihood.
+    # A data module whose batches only one architecture and its subclasses can read says
+    # so. Checked up front because the mismatch is otherwise silent: `--model_config.*`
+    # replaces the named config wholesale, `model_class_name` included, and a plain GPT
+    # will happily fit cross entropy to a batch laid out for a different likelihood.
     expected_class = getattr(data, "model_class_name", None)
-    if expected_class is not None and config.model_class_name != expected_class:
+    if expected_class is not None and not issubclass(model_class(config), model_class(expected_class)):
         raise ValueError(
-            f"{type(data).__name__} produces batches for model_class_name={expected_class!r}, but the model "
+            f"{type(data).__name__} produces batches for model_class_name={expected_class!r} or a subclass of it, "
+            f"but the model "
             f"config has {config.model_class_name!r}. `--model_config` replaces the config named by "
             f"`model_name` entirely, so set `--model_config.model_class_name {expected_class}` as well."
         )

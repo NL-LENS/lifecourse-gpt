@@ -1,5 +1,5 @@
 # Partially generated and refined with Claude Code (Opus 5).
-"""The competing-risks likelihoods Delphi is trained under."""
+"""The competing-risks likelihoods `Delphi` and `PiecewiseHazardDelphi` are trained under."""
 
 from collections.abc import Sequence
 
@@ -173,8 +173,8 @@ def chunked_piecewise_hazard_nll(
 
     Args:
         log_hazard: The head's output, shape `(B, T, n_bins * K)` with bin-major entries
-            (`b * K + k`), or the list of chunks `Delphi.forward` returns with
-            `lm_head_chunk_size > 0`. `K` is the number of types that can occur,
+            (`b * K + k`), or the list of chunks `PiecewiseHazardDelphi.forward`
+            returns with `lm_head_chunk_size > 0`. `K` is the number of types that can occur,
             `config.target_vocab_size`.
         age: Age of each input token in days, shape `(B, T)`.
         targets: Index of the next event, shape `(B, T)`. Values outside `pad_mask` are
