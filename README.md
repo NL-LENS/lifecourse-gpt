@@ -205,7 +205,7 @@ Build such a cache with `time_origin="birth"`: that is the only origin that reco
 
 ### Calendar time and the time between events
 
-Delphi only encodes each event's age. Two optional extensions, both off in `delphi-2m`, give the model more temporal information:
+Delphi only encodes each event's age. Two optional extensions give the model more temporal information:
 
 ```yaml
 model_config:
@@ -221,12 +221,8 @@ model_config:
   time_rope_max_period: 200.0
 ```
 
-- **`calendar_encoding`** adds a second sinusoidal encoding to the input embedding, next to the age encoding. It has `calendar_harmonics` harmonics of the year and sinusoids of the calendar year at the age encoding's frequencies. Age alone carries neither, because a given age falls in a different season and year for every birthdate. The static tokens are dated at birth, so they also tell the model the person's birth cohort and birth season. Generation needs the birthdates (`generate_trajectories(..., birthdate=...)`); `litgpt generate` passes them.
+- **`calendar_encoding`** adds a second sinusoidal encoding to the input embedding, next to the age encoding. This encoding stacks two temporal effects: Seasonal effects captured by the number of `calendar_harmonics` harmonics of the year and absolute time effects by sinusoids of the calendar year at the age encoding's frequencies. Age alone does not contain information about seasonal effects within and across calendar years, because a given age falls in a different season and year for every birthdate. The static tokens are dated at birth, so they also tell the model the person's birth cohort and birth season. Generation needs the birthdates (`generate_trajectories(..., birthdate=...)`) which `litgpt generate` passes.
 - **`time_rope`** is RoPE with the age in place of the token index. The attention score between two events then depends exactly on the time between them, in every head and layer, instead of only as far as the model learns to subtract two absolute age encodings. The absolute age stays in the embedding. The periods are spaced geometrically between the minimum and the maximum. Keep the maximum at about twice the longest interval to tell apart, because a rotation starts coming back after half a period. It adds no weights, and like index RoPE it keeps KV-cached sampling exact.
-
-Old checkpoints load unchanged: both settings default to off, and `time_rope` adds no weights at all.
-
-**What the encodings cannot do on their own.** Delphi's likelihood holds the event rates constant from one token to the next, so the wait after each token is exponential. The encodings change what the rates are *at* each token: after a `school_end` dated in July, `university_start` can become likely within weeks. But they cannot shape the timing *between* two tokens. Only `<no_event>` tokens let the rates change in an event-free stretch, and with `no_event_rate: 5.0` that happens once every five years. That is too coarse to say that `school_end` comes 8 years after `school_start`, give or take a few months. A denser grid, e.g. `no_event_rate: 1.0`, lets the rates change every year. It costs about one token per year of observed life, so a fixed `block_size` then covers a shorter window of each life. A sharply peaked waiting time without that cost would need a waiting-time distribution other than the exponential, which changes both the loss and the sampler.
 
 ### Using NOTES attributes (**experimental; will likely be changed soon**)
 
