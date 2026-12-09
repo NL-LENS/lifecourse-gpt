@@ -123,8 +123,10 @@ class Config:
     # Unit the age is measured in before it is encoded: "days", "weeks", "months" or
     # "years". The fastest sinusoid has a period of 2*pi units and the slowest one of
     # 2*pi*age_base units, so the unit sets the shortest cycle the encoding can resolve:
-    # about 6.3 years with "years", too slow for anything seasonal, and about 6.3 months
-    # with "months". Ages always arrive in days; only the encoding's scale changes.
+    # about 6.3 years with "years", and about 6.3 months with "months". Ages always arrive
+    # in days; only the encoding's scale changes. A finer unit resolves sub-year patterns
+    # in *age*, not the calendar season, which falls at a different age for every
+    # birthdate: that is what `calendar_encoding` is for.
     age_unit: Literal["days", "weeks", "months", "years"] = "years"
     # Time-to-event loss: floor on the expected waiting time, in the same unit as `age`
     # (days). Caps the implied event rate at `1 / t_min`, so that tied or same-day events
@@ -135,6 +137,32 @@ class Config:
     # Distinct from the residual dropout: it drops whole event embeddings while leaving
     # the age signal intact, so the model cannot lean on any single event.
     token_dropout: float = 0.0
+    # Calendar time encoding: adds an encoding of each token's calendar date, which is the
+    # person's birthdate plus the token's age, to the input embedding next to the age
+    # encoding. It has two parts. `calendar_harmonics` harmonics of the yearly cycle cover
+    # events that recur at the same time every year (the school year, tax returns).
+    # Sinusoids of the calendar year itself, at the age encoding's frequencies, cover
+    # period effects (reforms, recessions). Age alone can express neither, because a given
+    # age falls in a different season and year for every birthdate. Needs each sequence's
+    # `birthdate`, which `DelphiLifeEvents` batches carry. See `CalendarEncoding`.
+    calendar_encoding: bool = False
+    # Harmonics of the yearly cycle in the calendar encoding. Harmonic `k` has a period of
+    # a year / k, so the encoding can place a day of the year to within about
+    # a year / (2 * calendar_harmonics): two weeks with 12.
+    calendar_harmonics: int = 12
+    # Time-aware RoPE: rotates queries and keys by each token's age rather than its index
+    # in the sequence. The attention score between two events then depends on the time
+    # between them, e.g. "8 years since school_start", exactly and in every head, rather
+    # than only as far as the model learns to subtract two absolute age encodings. It
+    # rotates `int(rotary_percentage * head_size)` dimensions of each head, so set
+    # `rotary_percentage` to make that a positive, even number. See `time_rope_cache`.
+    time_rope: bool = False
+    # Shortest and longest period of the time-RoPE rotations, in years. The frequencies in
+    # between are spaced geometrically, as in index RoPE. The longest should be about twice
+    # the longest interval to tell apart: an interval of half a period is the furthest a
+    # rotation can turn before it starts coming back.
+    time_rope_min_period: float = 0.25
+    time_rope_max_period: float = 200.0
     # Number of leading vocabulary entries that can be targets, i.e. possible outcomes of
     # the time-to-event process. Only their logits enter the total event rate, in the loss
     # and when sampling; the rest -- static person-level tokens, which the data module
@@ -289,8 +317,9 @@ def check_indicator_and_length(
 # embedding at all and lets the age encoding be the only ordering signal. Events arrive
 # at irregular times, so a token's index in the sequence ("the third event") says much
 # less than its age ("at 31.4 years"), and encoding both makes the model fit the index.
-# Anything built on `AgeEncoding` should disable RoPE for the same reason. The model
-# itself lives in `litgpt.life_events.delphi`.
+# Anything built on `AgeEncoding` should disable index RoPE for the same reason. With
+# `time_rope=True`, RoPE rotates by age instead, and `rotary_percentage` then only sets
+# how many dimensions it rotates. The model itself lives in `litgpt.life_events.delphi`.
 #
 # `vocab_size` and `padded_vocab_size` are placeholders: `litgpt.pretrain` replaces both
 # with the vocabulary size of the life-events data module it trains on.
@@ -313,6 +342,9 @@ configs = [
         age_unit="years",
         t_min=0.0,
         token_dropout=0.0,
+        # Extensions beyond Delphi, see `Config`.
+        calendar_encoding=False,
+        time_rope=False,
     ),
 ]
 

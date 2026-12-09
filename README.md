@@ -116,6 +116,8 @@ idx = torch.tensor([vocab.encode(["birth", "school_start"])])
 age = torch.tensor([[0, 2200]])  # in days, as the model was trained
 events, ages = generate_trajectories(
     model, idx, age, max_new_tokens=10, termination_tokens=vocab.encode(["death"]),
+    # Only read by a model with `calendar_encoding`: days since 1970-01-01, one per row.
+    birthdate=torch.tensor([10957]),  # 2000-01-01
     # `<no_event>` is a real outcome the model was trained on, so it gets sampled too.
     # Add it here to draw only actual events: ignore_tokens=(vocab.pad_id, 1).
 )
@@ -136,7 +138,7 @@ litgpt/life_events/
     datamodule.py        # LifeEventsDataModule: prepare_data / split by individual / dataloaders
   delphi/                # everything specific to Delphi
     data.py              # DelphiLifeEvents: <no_event> insertion, windowing, shift, tie-mask collate
-    model.py             # Delphi(GPT): age encoding + token dropout
+    model.py             # Delphi(GPT): age encoding + token dropout, optional calendar encoding + time RoPE
     mask.py              # build_tie_mask, last_visible_index
     loss.py              # competing-risks likelihood (loss_ce + loss_dt)
     generate.py          # generate_trajectories
@@ -148,7 +150,7 @@ Training: `litgpt pretrain delphi-2m --data DelphiLifeEvents --data.event_paths 
 
 ### Adding an architecture
 
-1. Subclass `litgpt.model.GPT`. Override `embed(idx, **inputs)` to change the input embedding, and the static methods `model_inputs(batch)`, `compute_loss(logits, batch, config)` and `example_batch(...)` to define what the model reads from a batch and which loss it trains under.
+1. Subclass `litgpt.model.GPT`. Override `embed(idx, **inputs)` to change the input embedding, `rope(T, input_pos, **inputs)` to rotate queries and keys by something other than the token index, and the static methods `model_inputs(batch)`, `compute_loss(logits, batch, config)` and `example_batch(...)` to define what the model reads from a batch and which loss it trains under.
 2. Register it in `litgpt.model._MODEL_CLASSES`, or set `model_class_name` to its dotted import path.
 3. Subclass `LifeEventsDataModule`: set `specials` (reserved tokens, padding first) and implement `make_dataset(store, indices, train)` and `collate_fn()`. Batches are dicts of `(B, T)` tensors (and `(B, 1, T, T)` masks). They must already be shifted, with the targets under `labels`.
 4. If the model only works on one time axis, restrict `time_origins` (Delphi sets `("birth",)`); the base class rejects any other.
@@ -199,7 +201,28 @@ calendar = store.times_from(i, age, "epoch")        # days since 1970-01-01
 since_2000 = store.times_from(i, age, "2000-01-01")
 ```
 
-Build such a cache with `time_origin="birth"`: that is the only origin that records each individual's birthdate, so it is the only one from which every other axis is reachable. The dataset then puts both arrays in the batch under whatever names its model reads.
+Build such a cache with `time_origin="birth"`: that is the only origin that records each individual's birthdate, so it is the only one from which every other axis is reachable. The dataset then puts both arrays in the batch under whatever names its model reads. Delphi's calendar encoding, below, works like this: its batches carry each person's `birthdate` (their time offset), and the model dates every token at `birthdate + age`.
+
+### Calendar time and the time between events
+
+Delphi only encodes each event's age. Two optional extensions give the model more temporal information:
+
+```yaml
+model_config:
+  # The calendar date of each event: the time of year, for events that recur
+  # annually (the school year, tax returns), and the year itself, for period effects.
+  calendar_encoding: true
+  calendar_harmonics: 12     # harmonics of the yearly cycle: ~2-week resolution
+  # Attention that depends on the time between two events, e.g. "8 years since
+  # school_start", by rotating queries and keys by age instead of by index.
+  time_rope: true
+  rotary_percentage: 1.0     # share of each head's dimensions to rotate; must give an even number
+  time_rope_min_period: 0.25 # years: the fastest rotation
+  time_rope_max_period: 200.0
+```
+
+- **`calendar_encoding`** adds a second sinusoidal encoding to the input embedding, next to the age encoding. This encoding stacks two temporal effects: Seasonal effects captured by the number of `calendar_harmonics` harmonics of the year and absolute time effects by sinusoids of the calendar year at the age encoding's frequencies. Age alone does not contain information about seasonal effects within and across calendar years, because a given age falls in a different season and year for every birthdate. The static tokens are dated at birth, so they also tell the model the person's birth cohort and birth season. Generation needs the birthdates (`generate_trajectories(..., birthdate=...)`) which `litgpt generate` passes.
+- **`time_rope`** is RoPE with the age in place of the token index. The attention score between two events then depends exactly on the time between them, in every head and layer, instead of only as far as the model learns to subtract two absolute age encodings. The absolute age stays in the embedding. The periods are spaced geometrically between the minimum and the maximum. Keep the maximum at about twice the longest interval to tell apart, because a rotation starts coming back after half a period. It adds no weights, and like index RoPE it keeps KV-cached sampling exact.
 
 ### Using NOTES attributes (**experimental; will likely be changed soon**)
 

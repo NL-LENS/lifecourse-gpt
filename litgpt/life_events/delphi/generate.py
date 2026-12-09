@@ -26,6 +26,7 @@ def generate_trajectories(
     age: torch.Tensor,
     max_new_tokens: int = 100,
     *,
+    birthdate: torch.Tensor | None = None,
     max_age: float = 85 * 365.25,
     termination_tokens: Sequence[int] | None = None,
     ignore_tokens: Sequence[int] = (PAD_ID,),
@@ -58,11 +59,12 @@ def generate_trajectories(
     and never add to the total rate. They may still appear in the prompt.
 
     Past events are served from a KV cache, so each step only runs the newly sampled
-    event through the model. That is exact: ages enter only through the input embedding,
-    so the keys and values of an event never change once it has been appended, and the
-    plain causal mask of the cache is the right one because tie masking is deliberately
-    absent here. The tie mask hides a token's own target, and at sampling time there is
-    no target to leak. Any cache already set on `model` is cleared on the way out.
+    event through the model. That is exact: ages enter through the input embedding and,
+    with `time_rope`, through the rotation of each token's own query and key, so the keys
+    and values of an event never change once it has been appended. The plain causal mask
+    of the cache is the right one because tie masking is deliberately absent here. The
+    tie mask hides a token's own target, and at sampling time there is no target to
+    leak. Any cache already set on `model` is cleared on the way out.
 
     Prompts are right-padded, as `delphi_collate_fn` builds them, and every trajectory
     continues from its own last real event. Each row writes new events at its own cache
@@ -77,6 +79,9 @@ def generate_trajectories(
         age: Age of each conditioning token, shape `(B, T)`, in the unit the model was
             trained on (days). Values at padded positions are ignored.
         max_new_tokens: Maximum number of events to append per trajectory.
+        birthdate: Each row's birthdate in days since 1970-01-01, shape `(B,)`. Required
+            by a model with `calendar_encoding`, which dates prompt and sampled events
+            alike at `birthdate + age`; ignored otherwise.
         max_age: Stop a trajectory once its age passes this.
         termination_tokens: Event ids that end a trajectory, typically death. A
             trajectory that emits one is padded from then on.
@@ -109,6 +114,8 @@ def generate_trajectories(
     """
     if idx.shape != age.shape:
         raise ValueError(f"idx and age must have equal shape, but have {idx.shape} != {age.shape}")
+    if birthdate is not None and birthdate.shape != idx.shape[:1]:
+        raise ValueError(f"birthdate must have shape ({idx.size(0)},), one per row, but has {tuple(birthdate.shape)}")
     real = idx != pad_id
     lengths = real.sum(-1)
     if idx.size(1) == 0 or bool((lengths == 0).any()):
@@ -142,6 +149,7 @@ def generate_trajectories(
                 model,
                 idx,
                 age,
+                birthdate,
                 lengths,
                 max_new_tokens,
                 max_age,
@@ -168,6 +176,7 @@ def _sample(
     model: Delphi,
     idx: torch.Tensor,
     age: torch.Tensor,
+    birthdate: torch.Tensor | None,
     lengths: torch.Tensor,
     max_new_tokens: int,
     max_age: float,
@@ -215,7 +224,9 @@ def _sample(
         if step == 0:
             # Prefill with the whole prompt, padding included; it lies ahead of every
             # real event, so no real query can see it.
-            logits = model(idx, age=age, input_pos=torch.arange(T, device=idx.device), input_pos_maxp1=T)
+            logits = model(
+                idx, age=age, birthdate=birthdate, input_pos=torch.arange(T, device=idx.device), input_pos_maxp1=T
+            )
             logits = logits[rows, pos - 1]
         else:
             input_pos_maxp1 = int(pos.max())
@@ -227,6 +238,7 @@ def _sample(
             logits = model(
                 out_idx.gather(1, input_pos),
                 age=out_age.gather(1, input_pos),
+                birthdate=birthdate,
                 input_pos=input_pos,
                 input_pos_maxp1=input_pos_maxp1,
             )[:, -1]

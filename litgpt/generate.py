@@ -178,11 +178,14 @@ def setup(
         columns: dict[str, list[np.ndarray]] = {name: [] for name in ("ID", "SAMPLE", "TIME", "EVENT", "GENERATED")}
         for chunk in _chunks(rows, batch_size):
             idx, age = _pad([prompts[i] for i, _ in chunk], device)
+            # Ages are measured from birth, so each person's time offset is their birthdate.
+            birthdate = torch.tensor([int(store.time_offsets[i]) for i, _ in chunk], device=device)
             idx, age = generate_trajectories(
                 model,
                 idx,
                 age,
                 max_new_tokens,
+                birthdate=birthdate,
                 max_age=max_age * DAYS_PER_YEAR,
                 termination_tokens=termination,
                 no_repeat=no_repeat,
