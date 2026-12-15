@@ -14,10 +14,10 @@ from litgpt.life_events.delphi.hazard import (
 )
 from litgpt.life_events.delphi.mask import last_visible_index
 
-__all__ = ["chunked_cross_entropy_exp_waiting_time", "chunked_piecewise_hazard_nll"]
+__all__ = ["chunked_constant_hazard_nll", "chunked_piecewise_hazard_nll"]
 
 
-def chunked_cross_entropy_exp_waiting_time(
+def chunked_constant_hazard_nll(
     logits: torch.Tensor | list[torch.Tensor],
     age: torch.Tensor,
     targets: torch.Tensor,
@@ -28,12 +28,13 @@ def chunked_cross_entropy_exp_waiting_time(
     attn_mask: torch.Tensor | None = None,
     target_vocab_size: int | None = None,
 ) -> dict[str, torch.Tensor]:
-    """Negative log-likelihood of a continuous-time competing-risks process.
+    """Negative log-likelihood of competing risks with hazards that are constant between tokens.
 
-    Logits are read as log event rates: token `k` fires with rate `exp(logits[k])` per
-    unit of age, so the time to the *next* event of any type is exponential with the
-    total rate `sum_k exp(logits[k])`. The likelihood of observing event `j` after a
-    wait of `dt` then factorizes exactly:
+    Delphi's time-to-event model. Logits are read as log hazards, or rates: event type `k`
+    has the hazard `exp(logits[k])` per unit of age, and it stays constant from one token
+    until the next. The time to the *next* event of any type is then exponential with the
+    total rate `sum_k exp(logits[k])`, and the likelihood of observing event `j` after a
+    wait of `dt` factorizes exactly:
 
         log(rate_j) - total_rate * dt
             = [log(rate_j) - log(total_rate)]  -> `loss_ce`, which event
@@ -43,6 +44,11 @@ def chunked_cross_entropy_exp_waiting_time(
     rates are the same thing. The second pins down the absolute scale of the logits,
     which cross entropy alone leaves free. Add the two with equal weight to recover the
     joint likelihood; any other weighting is no longer a likelihood.
+
+    Time is continuous here, and a constant hazard cannot express a wait of a fixed length
+    or an event on a fixed date. `chunked_piecewise_hazard_nll` lets the hazards vary with
+    the days since the last token, and with the date. With a single bin and no calendar
+    term, it is this model grouped to days.
 
     Both terms share the `logsumexp` over the vocabulary and are averaged over the same
     positions, so they are computed in one pass here rather than by calling
@@ -169,7 +175,7 @@ def chunked_piecewise_hazard_nll(
     the probability of the day, and it caps the probability of an event on any one day at
     `1 - 1/e`, which rules out the very regularity a calendar term is for: an event that
     always falls on January 1st. With a single bin and no calendar term this is Delphi's
-    model, `chunked_cross_entropy_exp_waiting_time`, grouped to days.
+    model, `chunked_constant_hazard_nll`, grouped to days.
 
     Args:
         log_hazard: The head's output, shape `(B, T, n_bins * K)` with bin-major entries
@@ -186,7 +192,7 @@ def chunked_piecewise_hazard_nll(
             computes the loss in a single chunk.
         attn_mask: Optional. The tie mask from `build_tie_mask`, shape `(B, 1, T, T)`.
             The wait, and the day it starts from, are then taken from the last token the
-            query can see, as in `chunked_cross_entropy_exp_waiting_time`.
+            query can see, as in `chunked_constant_hazard_nll`.
         log_calendar: Optional. The calendar profiles `s`, shape `(K, 366)`, as
             `CalendarHazard` returns them. `None` means no calendar term.
         birthdate: Each sequence's birthdate in days since 1970-01-01, shape `(B,)`.

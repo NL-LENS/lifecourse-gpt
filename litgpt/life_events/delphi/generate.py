@@ -5,7 +5,7 @@
 
 A text sampler draws a token from a softmax and leaves time implicit, because the next
 token simply follows the last one. Here the model's logits are log event rates, so a
-step has to produce *both* the next event and the age at which it happens. See `loss.chunked_cross_entropy_exp_waiting_time` for the
+step has to produce *both* the next event and the age at which it happens. See `loss.chunked_constant_hazard_nll` for the
 likelihood these samples come from.
 """
 

@@ -132,7 +132,7 @@ class Config:
     # Time-to-event loss: floor on the expected waiting time, in the same unit as `age`
     # (days). Caps the implied event rate at `1 / t_min`, so that tied or same-day events
     # cannot drive it to infinity. `0.0` disables it. See
-    # `litgpt.life_events.delphi.loss.chunked_cross_entropy_exp_waiting_time`.
+    # `litgpt.life_events.delphi.loss.chunked_constant_hazard_nll`.
     t_min: float = 0.0
     # Dropout applied to the token embeddings only, before the age encoding is added.
     # Distinct from the residual dropout: it drops whole event embeddings while leaving

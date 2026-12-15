@@ -47,7 +47,7 @@ def test_batch_contract(tmp_path, dataset):
     assert batch["pad_mask"].shape == (b, t) and batch["pad_mask"].dtype == torch.bool
     assert batch["attn_mask"].shape == (b, 1, t, t) and batch["attn_mask"].dtype == torch.bool
 
-    # `chunked_cross_entropy_exp_waiting_time` gathers the waiting time at the last
+    # `chunked_constant_hazard_nll` gathers the waiting time at the last
     # *visible* key, which only measures the right interval because labels and ages are
     # an exact one-step shift of the inputs. Do not "optimize" this away.
     real = batch["pad_mask"][:, :-1] & batch["pad_mask"][:, 1:]

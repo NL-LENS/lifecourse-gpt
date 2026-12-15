@@ -26,7 +26,7 @@ import torch.nn as nn
 
 from litgpt.config import Config
 from litgpt.life_events.delphi.hazard import CalendarHazard
-from litgpt.life_events.delphi.loss import chunked_cross_entropy_exp_waiting_time, chunked_piecewise_hazard_nll
+from litgpt.life_events.delphi.loss import chunked_constant_hazard_nll, chunked_piecewise_hazard_nll
 from litgpt.model import GPT
 
 __all__ = [
@@ -307,9 +307,9 @@ class Delphi(GPT):
 
         That is not a tunable trade-off: the sum is exactly the negative log-likelihood of
         the competing-risks process, factored into which event occurs and when. Any other
-        weighting stops being a likelihood. See `chunked_cross_entropy_exp_waiting_time`.
+        weighting stops being a likelihood. See `chunked_constant_hazard_nll`.
         """
-        losses = chunked_cross_entropy_exp_waiting_time(
+        losses = chunked_constant_hazard_nll(
             logits,
             age=batch["age"],
             targets=batch["targets"],

@@ -467,11 +467,11 @@ class DelphiLifeEvents(LifeEventsDataModule):
     module's `vocab_size`, and `target_vocab_size` to its `target_vocab_size`, once the cache
     is built. With `static_fields` the two differ: the static tokens are inputs only, and
     `target_vocab_size` keeps them out of the total event rate in
-    `chunked_cross_entropy_exp_waiting_time`.
+    `chunked_constant_hazard_nll`.
 
     Two known reporting quirks, neither of which affects the training objective:
     Delphi excludes `<no_event>` from its *validation* metrics and this implementation
-    cannot, because `chunked_cross_entropy_exp_waiting_time` takes no ignore-token
+    cannot, because `chunked_constant_hazard_nll` takes no ignore-token
     argument -- so validation loss here is not numerically comparable to Delphi's
     published figures, only to our own checkpoints. And `litgpt.pretrain` counts tokens
     as `micro_batch_size * max_seq_length`, which overcounts when sequences are padded.
