@@ -53,6 +53,7 @@ size of its gradient. A table entry would then need ten thousand steps at a lear
 6e-4 to reach the peak of a date that is certain, `log(366)` and more, while the head's log
 hazards, sums over `n_embd` weights, move about a hundred times faster. Scaling the table up
 is a learning rate multiplier for it alone, which the optimizer setup need not know about.
+The default of `Config.calendar_hazard_scale`.
 """
 
 _OPEN_END = 2**40
@@ -113,6 +114,10 @@ class CalendarHazard(nn.Module):
 
     def __init__(self, n_types: int, scale: float = CALENDAR_SCALE) -> None:
         super().__init__()
+        if not 0 < scale < math.inf:
+            raise ValueError(
+                f"The calendar profile's scale, calendar_hazard_scale, must be positive and finite, got {scale}"
+            )
         self.scale = scale
         self.weight = nn.Parameter(torch.empty(n_types, DAYS_IN_LEAP_YEAR))
         self.reset_parameters()

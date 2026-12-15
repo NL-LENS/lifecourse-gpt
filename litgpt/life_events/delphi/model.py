@@ -356,7 +356,11 @@ class PiecewiseHazardDelphi(Delphi):
         # Only events that can occur get a hazard, so the head is no longer the vocabulary's size.
         n_bins = len(config.hazard_bins) + 1
         self.lm_head = nn.Linear(config.n_embd, n_bins * config.target_vocab_size, bias=config.lm_head_bias)
-        self.calendar = CalendarHazard(config.target_vocab_size) if config.calendar_hazard else None
+        self.calendar = (
+            CalendarHazard(config.target_vocab_size, scale=config.calendar_hazard_scale)
+            if config.calendar_hazard
+            else None
+        )
 
     @staticmethod
     def _check_time_model(config: Config) -> None:

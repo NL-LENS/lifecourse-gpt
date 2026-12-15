@@ -181,6 +181,14 @@ class Config:
     # profile, shared by all persons, so that events can follow the calendar: a record every
     # January 1st, say. See `litgpt.life_events.delphi.hazard.CalendarHazard`.
     calendar_hazard: bool = False
+    # Factor between the calendar profile's parameters and the log profile: in effect a
+    # learning rate multiplier for that table alone. Adam-type optimizers move each parameter
+    # by about the learning rate per step, and the head's log hazards, sums over `n_embd`
+    # weights, move about a hundred times faster than a single table entry. That holds only
+    # for such optimizers: with SGD the step grows by the square of this factor. It is part of
+    # the model, so changing it for a trained checkpoint changes the profile. See
+    # `litgpt.life_events.delphi.hazard.CALENDAR_SCALE`.
+    calendar_hazard_scale: float = 100.0
 
     def __post_init__(self):
         if self.head_size is None:

@@ -371,6 +371,9 @@ def test_head_and_calendar_follow_the_config():
     out = model(torch.tensor([[2, 3]]), age=torch.tensor([[0, 10]]))
     assert isinstance(out, HazardOutput)
     assert out.log_hazard.shape == (1, 2, 4) and out.log_calendar.shape == (4, 366)
+    assert model.calendar.scale == Config().calendar_hazard_scale == CALENDAR_SCALE
+    model = PiecewiseHazardDelphi(_config(calendar_hazard=True, calendar_hazard_scale=10.0))
+    assert model.calendar.scale == 10.0
     # Delphi itself keeps its vocabulary-sized head and plain logits.
     delphi = Delphi(_config(model_class_name="Delphi", hazard_bins=None))
     assert delphi.lm_head.out_features == 6 and not hasattr(delphi, "calendar")
@@ -392,6 +395,8 @@ def test_the_classes_are_selected_by_name():
         (dict(hazard_bins=[10, 10]), "strictly increasing"),
         (dict(hazard_bins=[1, 10]), "strictly increasing"),
         (dict(t_min=1.0), "t_min"),
+        (dict(calendar_hazard=True, calendar_hazard_scale=0.0), "calendar_hazard_scale"),
+        (dict(calendar_hazard=True, calendar_hazard_scale=float("inf")), "calendar_hazard_scale"),
     ],
 )
 def test_bad_hazard_configs_are_rejected(kwargs, match):
