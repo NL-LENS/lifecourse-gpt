@@ -79,6 +79,35 @@ targets and are shuffled in training (`shuffle_statics`). The model's `target_vo
 vocabulary without the static tokens: only those logits count as event rates, in the loss and when
 sampling, so static tokens never add to the total event rate and `litgpt generate` never samples them.
 
+A sequence longer than the context (`max_seq_length` events, less the static tokens) is cut into
+windows, each a training item of its own (`data.init_args.select: tile`, the default). Consecutive
+windows share one event, which is the last target of one window and the first input of the next.
+Every epoch then holds every interval of every sequence exactly once. Each person's first window
+holds a random number of intervals, from 1 to the context length, and every later window a full
+context. So where a window starts never depends on where its sequence ends. For example, with a
+context of 6 and a sequence of 9 events `e0` to `e8`, the first window might hold 2 intervals:
+
+```
+e0 e1 e2
+      e2 e3 e4 e5 e6 e7 e8
+```
+
+or 5:
+
+```
+e0 e1 e2 e3 e4 e5
+               e5 e6 e7 e8
+```
+
+Each of the 6 lengths is equally likely. This makes many windows short, and even a sequence that
+fits is usually cut. That does not bias the model. It cannot see that its window is short, because
+attention is causal and the cut never depends on what follows it. Short windows do cost padding
+and context, and slightly change the weight of each target in the loss.
+
+Validation is always tiled. Delphi's own `select: random`, one random window per person, is still
+available but biased: a window always ends before its sequence does, so the model learns that the
+first positions of a context are never followed by the end of a sequence.
+
 To sample trajectories from a trained checkpoint:
 
 ```bash
