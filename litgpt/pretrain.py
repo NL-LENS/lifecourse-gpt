@@ -135,6 +135,15 @@ def setup(
             f"config has {config.model_class_name!r}. `--model_config` replaces the config named by "
             f"`model_name` entirely, so set `--model_config.model_class_name {expected_class}` as well."
         )
+    # Tying shares row i of the head with token i's embedding. With hazard bins the head's
+    # rows are bins and event types instead, which line up with the tokens only for a single
+    # bin over a vocabulary without static tokens. The vocabulary is only known once the data
+    # is prepared, so every hazard_bins config is refused here, rather than after that.
+    if train.tie_embeddings and config.hazard_bins is not None:
+        raise ValueError(
+            "tie_embeddings needs a head with one row per token, but with hazard_bins the head has one row "
+            "per bin and event type. Set `--train.tie_embeddings false`."
+        )
     precision = precision or get_default_supported_precision(training=True)
     devices = parse_devices(devices)
     out_dir = init_out_dir(out_dir)

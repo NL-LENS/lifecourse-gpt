@@ -7,10 +7,13 @@ import calendar
 import math
 from datetime import date, timedelta
 
+import lightning as L
 import numpy as np
 import pytest
 import torch
 
+from litgpt import pretrain
+from litgpt.args import TrainArgs
 from litgpt.config import Config
 from litgpt.life_events.delphi.data import PAD_AGE, PAD_ID, DelphiLifeEvents
 from litgpt.life_events.delphi.generate import generate_trajectories
@@ -525,6 +528,41 @@ def test_no_repeat_and_ignored_tokens_hold_with_bins():
     # Types 2 and 3 are in the prompt and padding is ignored: only 1, 4 and 5 remain, once each.
     assert sorted(sampled) == [1, 4, 5]
     assert (new_age[0, 1 : 2 + len(sampled)].diff() >= 1).all()
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        dict(hazard_bins=[8, 31]),
+        dict(hazard_bins=[], target_vocab_size=4),
+        # Two bins of three event types: the head has the vocabulary's shape, not its rows.
+        dict(hazard_bins=[8], target_vocab_size=3),
+    ],
+)
+def test_tied_embeddings_are_refused(tmp_path, dataset, kwargs):
+    data = helpers.make_module(tmp_path, dataset, cls=DelphiLifeEvents)
+    train = TrainArgs(tie_embeddings=True, max_tokens=16, max_norm=1.0, micro_batch_size=1, global_batch_size=1)
+    with pytest.raises(ValueError, match="tie_embeddings"):
+        pretrain.setup("custom", model_config=_config(**kwargs), data=data, out_dir=tmp_path / "out", train=train)
+    # Refused before the data is prepared or the run directory made.
+    assert not (tmp_path / "cache").exists() and not (tmp_path / "out").exists()
+
+
+def test_a_wrapped_model_is_sampled_with_its_bins():
+    """A Fabric-wrapped model is no `PiecewiseHazardDelphi` instance, yet samples as one."""
+    torch.manual_seed(0)
+    model = PiecewiseHazardDelphi(_config())
+    model.apply(model._init_weights)
+    wrapped = L.Fabric(accelerator="cpu", devices=1).setup(model)
+    assert not isinstance(wrapped, PiecewiseHazardDelphi)
+    idx, age = torch.tensor([[2, 3]]), torch.tensor([[0, 100]])
+    expected, got = (
+        generate_trajectories(
+            m, idx, age, max_new_tokens=6, max_age=float("inf"), generator=torch.Generator().manual_seed(0)
+        )
+        for m in (model, wrapped)
+    )
+    assert torch.equal(got[0], expected[0]) and torch.equal(got[1], expected[1])
 
 
 def test_generate_cli_with_calendar_hazard(tmp_path, dataset):

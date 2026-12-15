@@ -15,7 +15,7 @@ import torch
 
 from litgpt.life_events.delphi.data import NO_EVENT_ID, PAD_AGE, PAD_ID
 from litgpt.life_events.delphi.hazard import bin_bounds, calendar_sums, sample_piecewise
-from litgpt.life_events.delphi.model import Delphi, HazardOutput, PiecewiseHazardDelphi
+from litgpt.life_events.delphi.model import Delphi, HazardOutput
 
 __all__ = ["generate_trajectories"]
 
@@ -221,7 +221,10 @@ def _sample(
     """
     B, T = idx.shape
     # The exponential step is Delphi's own; a subclass with hazard bins draws whole days.
-    hazard_bins = model.config.hazard_bins if isinstance(model, PiecewiseHazardDelphi) else None
+    # Read off the config, which Delphi refuses with bins, rather than the class: a model
+    # wrapped by `torch.compile` or `fabric.setup` is no instance of its class, but its
+    # `config` is still the model's own.
+    hazard_bins = model.config.hazard_bins
     bins = None if hazard_bins is None else bin_bounds(hazard_bins, device=idx.device)
     # Capped at the model's context, which the loop below refuses to run past. Checked
     # there rather than here so that trajectories which terminate early are unaffected
