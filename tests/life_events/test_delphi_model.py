@@ -4,7 +4,9 @@
 """Delphi's model, tie mask and likelihood, and the hooks it plugs into."""
 
 import math
+import warnings
 
+import numpy as np
 import pytest
 import torch
 
@@ -13,9 +15,23 @@ from litgpt.life_events.delphi.data import NO_EVENT_ID, PAD_AGE, PAD_ID
 from litgpt.life_events.delphi.generate import generate_trajectories
 from litgpt.life_events.delphi.loss import chunked_cross_entropy_exp_waiting_time
 from litgpt.life_events.delphi.mask import build_tie_mask, last_visible_index
-from litgpt.life_events.delphi.model import AgeEncoding, Delphi
-from litgpt.model import GPT, batched_index_select, model_class
+from litgpt.life_events.delphi.model import (
+    DAYS_PER_CALENDAR_YEAR,
+    AgeEncoding,
+    CalendarEncoding,
+    Delphi,
+    time_of_year,
+    time_rope_cache,
+)
+from litgpt.model import GPT, apply_rope, batched_index_select, build_rope_cache, model_class
 from litgpt.pretrain import _unpack_batch, forward_loss
+
+EXTENSIONS = dict(calendar_encoding=True, time_rope=True, rotary_percentage=1.0)
+"""Both optional extensions beyond Delphi, on a `_config` whose head has 4 dimensions."""
+
+WITH_EXTENSIONS = pytest.mark.parametrize(
+    "extensions", [pytest.param({}, id="delphi"), pytest.param(EXTENSIONS, id="calendar-time-rope")]
+)
 
 
 def _config(**kwargs):
@@ -151,10 +167,13 @@ def test_unpack_batch_only_truncates_dict_batches():
         "labels": torch.ones(b, t, dtype=torch.int32),
         "pad_mask": torch.ones(b, t, dtype=torch.bool),
         "note_x": torch.zeros(b, t, dtype=torch.float32),
+        "birthdate": torch.arange(b, dtype=torch.int32),
         "attn_mask": torch.ones(b, 1, t, t, dtype=torch.bool),
     }
     unpacked = _unpack_batch(batch, max_seq_length=3)
-    assert set(unpacked) == {"input_ids", "targets", "pad_mask", "note_x", "attn_mask"}
+    assert set(unpacked) == {"input_ids", "targets", "pad_mask", "note_x", "birthdate", "attn_mask"}
+    # One value per sequence, so there is no sequence axis to cut.
+    assert unpacked["birthdate"].shape == (b,) and unpacked["birthdate"].dtype == torch.int64
     assert unpacked["input_ids"].shape == (b, 3) and unpacked["input_ids"].dtype == torch.int64
     assert unpacked["targets"].dtype == torch.int64
     assert unpacked["pad_mask"].dtype == torch.bool and unpacked["note_x"].dtype == torch.float32
@@ -174,7 +193,7 @@ def test_forward_loss_dispatches_on_the_model_class():
 
 
 def test_example_batches_measure_on_the_meta_device():
-    for config in (_config(model_class_name="GPT"), _config()):
+    for config in (_config(model_class_name="GPT"), _config(), _config(**EXTENSIONS)):
         arch = model_class(config)
         with torch.device("meta"):
             model = arch(config)
@@ -199,24 +218,28 @@ def test_generate_trajectories():
     assert not (new_idx[:, 2:] == 0).any()
 
 
-def test_kv_cache_matches_full_forward():
-    # Ages enter only through the input embedding, so an event's keys and values never
-    # change once appended and the cache must reproduce a full re-run of the sequence.
+@WITH_EXTENSIONS
+def test_kv_cache_matches_full_forward(extensions):
+    # Ages enter through the input embedding and, with `time_rope`, the rotation of a
+    # token's own key, so an event's keys and values never change once appended and the
+    # cache must reproduce a full re-run of the sequence.
     torch.manual_seed(0)
-    model = Delphi(_config(block_size=16)).eval()
+    model = Delphi(_config(block_size=16, **extensions)).eval()
     model.apply(model._init_weights)
     idx = torch.randint(1, 6, (3, 12))
     age = torch.randint(0, 30_000, (3, 12)).sort(dim=1).values
+    birthdate = torch.tensor([-12_000, 0, 9_000])
 
     with torch.inference_mode():
-        expected = model(idx, age=age)
+        expected = model(idx, age=age, birthdate=birthdate)
         model.set_kv_cache(batch_size=3, max_seq_length=12)
-        chunks = [model(idx[:, :5], age=age[:, :5], input_pos=torch.arange(5), input_pos_maxp1=5)]
+        chunks = [model(idx[:, :5], age=age[:, :5], birthdate=birthdate, input_pos=torch.arange(5), input_pos_maxp1=5)]
         for pos in range(5, 12):
             chunks.append(
                 model(
                     idx[:, pos : pos + 1],
                     age=age[:, pos : pos + 1],
+                    birthdate=birthdate,
                     input_pos=torch.tensor([pos]),
                     input_pos_maxp1=pos + 1,
                 )
@@ -247,20 +270,25 @@ def test_batched_index_select_handles_empty_tensors():
     torch.testing.assert_close(batched_index_select(t, 0, torch.tensor([[3], [5]])), t[torch.tensor([[3], [5]])])
 
 
-def test_generate_continues_each_row_from_its_last_real_event():
+@WITH_EXTENSIONS
+def test_generate_continues_each_row_from_its_last_real_event(extensions):
     torch.manual_seed(0)
-    model = Delphi(_config(block_size=16))
+    model = Delphi(_config(block_size=16, **extensions))
     model.apply(model._init_weights)
     lengths = [2, 5, 3]
     idx = torch.tensor([[2, 3, 0, 0, 0], [4, 2, 5, 3, 2], [5, 5, 4, 0, 0]])
     age = torch.tensor([[10, 400, -1, -1, -1], [0, 50, 90, 300, 800], [5, 6, 700, -1, -1]])
+    # Each row keeps its own birthdate: dating it with another row's would change its logits.
+    birthdate = torch.tensor([-5_000, 3_000, 11_000])
 
     # Record the logits each step samples from: the prefill covers the whole prompt,
     # every later forward a single event per row.
     seen = []
     hook = model.register_forward_hook(lambda module, args, out: seen.append(out.detach().clone()))
     n = 4
-    new_idx, new_age = generate_trajectories(model, idx, age, max_new_tokens=n, max_age=float("inf"))
+    new_idx, new_age = generate_trajectories(
+        model, idx, age, max_new_tokens=n, birthdate=birthdate, max_age=float("inf")
+    )
     assert new_idx.shape == new_age.shape == (3, 5 + n)
     hook.remove()
     assert len(seen) == n
@@ -273,7 +301,9 @@ def test_generate_continues_each_row_from_its_last_real_event():
         assert (new_age[b, L + n :] == PAD_AGE).all()
         # Each step saw exactly the logits of running this row alone and unpadded.
         with torch.inference_mode():
-            expected = model(new_idx[b : b + 1, : L + n], age=new_age[b : b + 1, : L + n])[0, L - 1 : L + n - 1]
+            expected = model(
+                new_idx[b : b + 1, : L + n], age=new_age[b : b + 1, : L + n], birthdate=birthdate[b : b + 1]
+            )[0, L - 1 : L + n - 1]
         actual = torch.stack([seen[0][b, L - 1]] + [out[b, 0] for out in seen[1:]])
         torch.testing.assert_close(actual, expected)
 
@@ -416,3 +446,137 @@ def test_generate_never_samples_past_target_vocab_size():
     assert not (sampled >= 4).any()
     # Only 1 (repeatable) and 3 remain, and 2 is blocked by `no_repeat`.
     assert set(sampled[sampled != PAD_ID].tolist()) <= {NO_EVENT_ID, 3}
+
+
+def _days(iso: str) -> int:
+    return int(np.datetime64(iso, "D").astype(np.int64))
+
+
+def test_time_of_year_follows_the_calendar():
+    """Day counts alone place a date in its year to within 1.2 days, over any span."""
+    dates = np.arange(np.datetime64("1900-01-01"), np.datetime64("2101-01-01"))
+    day_of_year = (dates - dates.astype("datetime64[Y]")).astype(np.int64)
+    fraction = time_of_year(torch.from_numpy((dates - np.datetime64("1970-01-01")).astype(np.int64)))
+    assert ((fraction >= 0) & (fraction < 1)).all()
+    error = fraction.double().numpy() * DAYS_PER_CALENDAR_YEAR - day_of_year
+    # On the circle: Dec 31 and Jan 1 are a day apart, not a year.
+    error = (error + DAYS_PER_CALENDAR_YEAR / 2) % DAYS_PER_CALENDAR_YEAR - DAYS_PER_CALENDAR_YEAR / 2
+    assert np.abs(error).max() < 1.21
+    # The Gregorian calendar repeats every 400 years, and so does the error. Compared on
+    # the circle, since a fraction of 0.99999 is as close to New Year as one of 0.
+    fraction = time_of_year(torch.tensor([-146_097, 0, 146_097]))
+    assert torch.minimum(fraction, 1 - fraction).max() < 1e-5
+
+
+def test_calendar_encoding_repeats_every_year():
+    torch.manual_seed(0)
+    encoding = CalendarEncoding(_config(calendar_harmonics=4))
+    assert encoding.linear.in_features == 2 * 4 + 8
+    with torch.no_grad():
+        encoding.linear.weight.normal_()
+    season = CalendarEncoding(_config(calendar_harmonics=4))
+    with torch.no_grad():
+        season.linear.weight.copy_(encoding.linear.weight)
+        season.linear.weight[:, 2 * 4 :] = 0.0  # Only the harmonics of the year are left.
+
+    september = torch.tensor([[_days("1975-09-01"), _days("2003-09-01"), _days("2024-09-01")]])
+    march = torch.tensor([[_days("1975-03-01"), _days("2003-03-01"), _days("2024-03-01")]])
+    same_day = season(september)
+    torch.testing.assert_close(same_day, same_day[:, :1].expand_as(same_day), atol=0.2, rtol=0)
+    assert (season(march) - same_day).abs().amax(-1).min() > 1.0
+    # The trend tells the years apart, though: the full encoding does not repeat.
+    full = encoding(september)
+    assert (full[:, 1:] - full[:, :1]).abs().amax(-1).min() > 1.0
+
+
+def test_calendar_encoding_dates_events_by_birthdate():
+    torch.manual_seed(0)
+    model = Delphi(_config(calendar_encoding=True)).eval()
+    model.apply(model._init_weights)
+    idx, age = torch.tensor([[2, 3, 4]]), torch.tensor([[0, 3_000, 9_000]])
+    early, late = torch.tensor([_days("1950-01-01")]), torch.tensor([_days("1950-07-01")])
+    assert not torch.allclose(model(idx, age=age, birthdate=early), model(idx, age=age, birthdate=late))
+    with pytest.raises(ValueError, match="birthdate"):
+        model(idx, age=age)
+    with pytest.raises(ValueError, match="birthdate"):
+        model(idx, age=age, birthdate=torch.tensor([0, 0]))
+    # Without ages there is no timing at all, so nothing to date either.
+    assert model(idx).shape == (1, 3, 6)
+
+    # Delphi itself takes no notice of the birthdate.
+    delphi = Delphi(_config()).eval()
+    torch.testing.assert_close(delphi(idx, age=age, birthdate=early), delphi(idx, age=age, birthdate=late))
+    with pytest.raises(ValueError, match="one per row"):
+        generate_trajectories(delphi, idx, age, max_new_tokens=1, birthdate=torch.tensor([[0]]))
+
+
+def test_calendar_encoding_needs_a_harmonic():
+    with pytest.raises(ValueError, match="calendar_harmonics"):
+        Delphi(_config(calendar_encoding=True, calendar_harmonics=0))
+
+
+def test_time_rope_scores_depend_only_on_the_time_between_events():
+    torch.manual_seed(0)
+    q, k = torch.randn(2, 1, 2, 5, 8).unbind(0)  # (B, n_head, T, rope_n_elem)
+    age = torch.tensor([[0, 400, 2_920, 10_000, 25_000], [100, 500, 3_020, 10_100, 25_100]])
+
+    def scores(age):
+        cos, sin = time_rope_cache(age, n_elem=8, min_period=0.25, max_period=200.0)
+        return apply_rope(q, cos, sin) @ apply_rope(k, cos, sin).transpose(-1, -2)
+
+    # The second row is the first one, 100 days later: the same gaps between events.
+    same_gaps = scores(age)
+    torch.testing.assert_close(same_gaps[0], same_gaps[1], atol=1e-3, rtol=1e-4)
+    stretched = scores(age * torch.tensor([[1], [2]]))
+    assert (stretched[0] - stretched[1]).abs().max() > 0.1
+
+
+def test_time_rope_is_laid_out_like_index_rope():
+    """At integer ages and with the matching periods, it is litgpt's RoPE cache exactly."""
+    n_elem, base = 4, 10_000
+    # Index RoPE turns by 1 and by base**-0.5 radians per position.
+    periods = [2 * math.pi / theta / 365.25 for theta in (1.0, base**-0.5)]
+    cos, sin = time_rope_cache(torch.arange(12)[None], n_elem, *periods)
+    expected_cos, expected_sin = build_rope_cache(12, n_elem, base=base)
+    torch.testing.assert_close(cos[0], expected_cos)
+    torch.testing.assert_close(sin[0], expected_sin)
+
+
+def test_time_rope_replaces_index_rope():
+    torch.manual_seed(0)
+    model = Delphi(_config(time_rope=True, rotary_percentage=1.0)).eval()
+    model.apply(model._init_weights)
+    idx = torch.tensor([[2, 3, 4, 5]])
+    age = torch.tensor([[0, 100, 3_000, 9_000]])
+    cos, sin = model.rope(4, age=age)
+    assert cos.shape == sin.shape == (1, 4, 4)
+    # Index RoPE would be identical for both rows, rotating by position.
+    assert not torch.allclose(model(idx, age=age), model(idx, age=age * 2))
+    # Without ages, the identity rotation: no timing at all.
+    cos, sin = model.rope(4)
+    assert (cos == 1).all() and (sin == 0).all()
+
+
+def test_time_rope_validates_its_settings():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # The index-RoPE warning does not apply to it.
+        Delphi(_config(time_rope=True, rotary_percentage=0.5))
+    with pytest.raises(ValueError, match="positive even number"):
+        Delphi(_config(time_rope=True, rotary_percentage=0.0))
+    with pytest.raises(ValueError, match="positive even number"):
+        Delphi(_config(time_rope=True, rotary_percentage=0.25))
+    with pytest.raises(ValueError, match="time_rope_min_period"):
+        Delphi(_config(**EXTENSIONS, time_rope_min_period=10.0, time_rope_max_period=1.0))
+
+
+def test_calendar_encoding_adds_only_its_projection():
+    """Old Delphi checkpoints keep loading; time RoPE has no weights at all."""
+    delphi = set(Delphi(_config()).state_dict())
+    assert set(Delphi(_config(time_rope=True, rotary_percentage=1.0)).state_dict()) == delphi
+    assert set(Delphi(_config(calendar_encoding=True)).state_dict()) - delphi == {"transformer.wce.linear.weight"}
+
+
+def test_calendar_encoding_takes_the_dtype_of_its_weights():
+    """Dates are resolved in float32 whatever the weights are in, e.g. under `bf16-true`."""
+    encoding = CalendarEncoding(_config()).to(torch.bfloat16)
+    assert encoding(torch.tensor([[-20_000, 0, 20_000]])).dtype == torch.bfloat16

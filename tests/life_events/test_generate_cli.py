@@ -30,9 +30,8 @@ def _checkpoint(tmp_path, dataset, config_kwargs=None, **data_kwargs):
         n_layer=1,
         n_head=2,
         n_embd=8,
-        rotary_percentage=0.0,
         target_vocab_size=data.target_vocab_size,
-        **(config_kwargs or {}),
+        **{"rotary_percentage": 0.0, **(config_kwargs or {})},
     )
     torch.manual_seed(0)
     model = Delphi(config)
@@ -173,3 +172,30 @@ def test_generate_refuses_a_model_whose_target_vocab_includes_the_statics(tmp_pa
     save_config(config, checkpoint_dir)
     with pytest.raises(ValueError, match="target_vocab_size"):
         generate(checkpoint_dir, out_path=tmp_path / "out.parquet", max_new_tokens=4)
+
+
+def test_generate_dates_every_person_by_their_own_birthdate(tmp_path, dataset, monkeypatch):
+    """A checkpoint with the calendar encoding and time RoPE survives the round trip
+    through `model_config.yaml`, and samples with each person's birthdate."""
+    pytest.importorskip("pyarrow")
+    import numpy as np
+
+    import litgpt.generate as cli
+
+    extensions = dict(calendar_encoding=True, time_rope=True, rotary_percentage=1.0)
+    checkpoint_dir, _ = _checkpoint(tmp_path, dataset, config_kwargs=extensions)
+    seen = []
+
+    def recording(model, idx, age, *args, birthdate=None, **kwargs):
+        assert model.config.calendar_encoding and model.config.time_rope
+        seen.extend(birthdate.tolist())
+        return generate_trajectories(model, idx, age, *args, birthdate=birthdate, **kwargs)
+
+    generate_trajectories = cli.generate_trajectories
+    monkeypatch.setattr(cli, "generate_trajectories", recording)
+    out_path = tmp_path / "trajectories.parquet"
+    generate(checkpoint_dir, out_path=out_path, split="all", max_new_tokens=4, batch_size=2)
+
+    days = {person: int(np.datetime64(birthdate, "D").astype(np.int64)) for person, birthdate in BIRTHDATES.items()}
+    assert sorted(seen) == sorted(days.values())
+    assert {person for person, _ in _trajectories(out_path)} == set(BIRTHDATES)
