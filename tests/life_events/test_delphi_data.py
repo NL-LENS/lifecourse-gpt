@@ -193,10 +193,14 @@ def test_samples_carry_the_birthdate(tmp_path, dataset):
     """In days since 1970-01-01, which is what `calendar_encoding` adds the ages to."""
     data = prepared(tmp_path, dataset)
     store = data.train_dataset.store
+    # Tiled, a person can give several samples; here one does, so later windows are covered too.
+    assert len(data.train_dataset) > len(data.train_dataset.indices)
     for dataset_ in (data.train_dataset, data.val_dataset):
-        for k, person in enumerate(dataset_.indices):
+        for idx in range(len(dataset_)):
+            # The person a sample comes from, as `__getitem__` finds it.
+            person = dataset_.indices[np.searchsorted(dataset_._first_item, idx, side="right") - 1]
             expected = np.datetime64(helpers.BIRTHDATES[store.ids[person]], "D").astype(np.int64)
-            assert dataset_[k]["birthdate"].item() == expected
+            assert dataset_[idx]["birthdate"].item() == expected
 
 
 @pytest.mark.parametrize(
