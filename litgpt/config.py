@@ -25,7 +25,7 @@ def find_multiple(n: int, k: int) -> int:
 class Config:
     name: str = ""
     # The `litgpt.model.GPT` subclass to build, see `litgpt.model.model_class`: a short
-    # name such as "GPT" or "Delphi", or a dotted import path.
+    # name such as "GPT", "Delphi" or "PiecewiseHazardDelphi", or a dotted import path.
     model_class_name: str = "GPT"
     # General size parameters
     block_size: int = 4096
@@ -115,7 +115,8 @@ class Config:
     # `rope_base` is used, for 1 `rope_local_base_freq` is used. If
     # `len(rope_indices) > n_layer`, we only use the initial part.
     rope_indices: list[int] | None = None
-    # Life-course (Delphi) models. Only read by `litgpt.life_events.delphi.model.Delphi`.
+    # Life-course (Delphi) models. Only read by `litgpt.life_events.delphi.model.Delphi`
+    # and its subclasses.
     # Age encoding: base of the geometric sequence of sinusoidal frequencies used
     # to encode a token's age. Analogous to `rope_base`, but the encoded quantity is
     # a continuous age in `age_unit` rather than an integer position.
@@ -131,7 +132,7 @@ class Config:
     # Time-to-event loss: floor on the expected waiting time, in the same unit as `age`
     # (days). Caps the implied event rate at `1 / t_min`, so that tied or same-day events
     # cannot drive it to infinity. `0.0` disables it. See
-    # `litgpt.life_events.delphi.loss.chunked_cross_entropy_exp_waiting_time`.
+    # `litgpt.life_events.delphi.loss.chunked_constant_hazard_nll`.
     t_min: float = 0.0
     # Dropout applied to the token embeddings only, before the age encoding is added.
     # Distinct from the residual dropout: it drops whole event embeddings while leaving
@@ -169,6 +170,26 @@ class Config:
     # places last, and any padding up to `padded_vocab_size` -- can be read but never occur.
     # `None` means `vocab_size`. `litgpt.pretrain` sets it from a life-events data module.
     target_vocab_size: int | None = None
+    # Bins of `PiecewiseHazardDelphi`, which requires them; `Delphi` rejects them, because
+    # its rates stay constant until the next token. The rates are piecewise constant over the
+    # days since the last token instead, with one log hazard per event type and bin from the
+    # head. The list holds the first day of every bin but the first, which starts on day 1:
+    # `[8, 31]` gives days 1-7, 8-30 and 31 onwards; `[]` a single bin. See
+    # `litgpt.life_events.delphi.loss.chunked_piecewise_hazard_nll`.
+    hazard_bins: list[int] | None = None
+    # `PiecewiseHazardDelphi` only: a positive value multiplies each event type's hazard by a
+    # learned day-of-year profile, shared by all persons, so that events can follow the
+    # calendar: a record every January 1st, say. `0` gives no calendar term, which is what a
+    # zero factor would make of the profile anyway: flat. See
+    # `litgpt.life_events.delphi.hazard.CalendarHazard`.
+    # The value is the factor between the profile's parameters and the log profile: in effect
+    # a learning rate multiplier for that table alone. Adam-type optimizers move each parameter
+    # by about the learning rate per step, and the head's log hazards, sums over `n_embd`
+    # weights, move about a hundred times faster than a single table entry, so 100 suits them
+    # (`litgpt.life_events.delphi.hazard.CALENDAR_SCALE`). With SGD the step grows by the
+    # square of this factor instead. It is part of the model, so changing it for a trained
+    # checkpoint changes the profile.
+    calendar_hazard_scale: float = 0.0
 
     def __post_init__(self):
         if self.head_size is None:
@@ -313,6 +334,9 @@ def check_indicator_and_length(
 ######################################
 # Adapted from https://github.com/gerstung-lab/Delphi/blob/main/model.py under the MIT license
 #
+# `delphi-2m` is the published Delphi-2M. `delphi-2m-piecewise` is the same network under
+# `PiecewiseHazardDelphi`'s time-to-event model, with the calendar term.
+#
 # `rotary_percentage=0.0` is important here because Delphi carries no positional
 # embedding at all and lets the age encoding be the only ordering signal. Events arrive
 # at irregular times, so a token's index in the sequence ("the third event") says much
@@ -323,28 +347,36 @@ def check_indicator_and_length(
 #
 # `vocab_size` and `padded_vocab_size` are placeholders: `litgpt.pretrain` replaces both
 # with the vocabulary size of the life-events data module it trains on.
+delphi_2m = dict(
+    name="delphi-2m",
+    model_class_name="Delphi",
+    block_size=48,
+    vocab_size=1270,
+    padded_vocab_size=1270,
+    n_layer=12,
+    n_head=12,
+    n_embd=120,
+    rotary_percentage=0.0,
+    parallel_residual=False,
+    bias=True,
+    norm_class_name="LayerNorm",
+    mlp_class_name="GptNeoxMLP",
+    intermediate_size=480,
+    age_unit="years",
+    t_min=0.0,
+    token_dropout=0.0,
+    # Extensions beyond Delphi, see `Config`.
+    calendar_encoding=False,
+    time_rope=False,
+)
 configs = [
+    delphi_2m,
     dict(
-        name="delphi-2m",
-        model_class_name="Delphi",
-        block_size=48,
-        vocab_size=1270,
-        padded_vocab_size=1270,
-        n_layer=12,
-        n_head=12,
-        n_embd=120,
-        rotary_percentage=0.0,
-        parallel_residual=False,
-        bias=True,
-        norm_class_name="LayerNorm",
-        mlp_class_name="GptNeoxMLP",
-        intermediate_size=480,
-        age_unit="years",
-        t_min=0.0,
-        token_dropout=0.0,
-        # Extensions beyond Delphi, see `Config`.
-        calendar_encoding=False,
-        time_rope=False,
+        delphi_2m,
+        name="delphi-2m-piecewise",
+        model_class_name="PiecewiseHazardDelphi",
+        hazard_bins=[8, 15, 31, 61, 92, 183, 274, 366, 731, 1096, 1827, 3653],
+        calendar_hazard_scale=100.0,
     ),
 ]
 

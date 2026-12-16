@@ -13,7 +13,7 @@ import torch
 from litgpt.config import Config
 from litgpt.life_events.delphi.data import NO_EVENT_ID, PAD_AGE, PAD_ID
 from litgpt.life_events.delphi.generate import generate_trajectories
-from litgpt.life_events.delphi.loss import chunked_cross_entropy_exp_waiting_time
+from litgpt.life_events.delphi.loss import chunked_constant_hazard_nll
 from litgpt.life_events.delphi.mask import build_tie_mask, last_visible_index
 from litgpt.life_events.delphi.model import (
     DAYS_PER_CALENDAR_YEAR,
@@ -146,7 +146,7 @@ def test_waiting_time_loss_matches_a_hand_computation():
     targets = torch.tensor([[1, 0]])
     targets_age = torch.tensor([[10, 15]])
     pad_mask = torch.tensor([[True, True]])
-    losses = chunked_cross_entropy_exp_waiting_time(logits, age, targets, targets_age, pad_mask)
+    losses = chunked_constant_hazard_nll(logits, age, targets, targets_age, pad_mask)
 
     # Position 0: rates (1, 2), total 3, target 1 after 10 days.
     # Position 1: rates (3, 1), total 4, target 0 after 5 days.
@@ -156,7 +156,7 @@ def test_waiting_time_loss_matches_a_hand_computation():
     assert losses["loss_dt"].item() == pytest.approx(sum(dt) / 2)
 
     # Chunking changes memory use, not the result.
-    chunked = chunked_cross_entropy_exp_waiting_time(logits, age, targets, targets_age, pad_mask, chunk_size=1)
+    chunked = chunked_constant_hazard_nll(logits, age, targets, targets_age, pad_mask, chunk_size=1)
     assert all(torch.allclose(losses[k], chunked[k]) for k in losses)
 
 
@@ -396,12 +396,12 @@ def test_logits_past_target_vocab_size_do_not_enter_the_loss():
     targets_age = torch.tensor([[10, 20, 30], [5, 5, -1]])
     pad_mask = targets != -100
     args = (age, targets, targets_age, pad_mask)
-    expected = chunked_cross_entropy_exp_waiting_time(logits, *args)
+    expected = chunked_constant_hazard_nll(logits, *args)
     # Two more entries, huge, as statics or padding could be: sliced away, they change nothing.
     padded = torch.cat([logits, torch.full((2, 3, 2), 50.0)], dim=-1)
-    actual = chunked_cross_entropy_exp_waiting_time(padded, *args, target_vocab_size=4)
+    actual = chunked_constant_hazard_nll(padded, *args, target_vocab_size=4)
     assert all(torch.allclose(expected[k], actual[k]) for k in expected)
-    unmasked = chunked_cross_entropy_exp_waiting_time(padded, *args)
+    unmasked = chunked_constant_hazard_nll(padded, *args)
     assert unmasked["loss_ce"] > expected["loss_ce"] + 10
 
 

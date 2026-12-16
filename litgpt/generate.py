@@ -40,6 +40,7 @@ from litgpt.life_events.delphi.data import (
 )
 from litgpt.life_events.delphi.generate import generate_trajectories
 from litgpt.life_events.delphi.model import Delphi
+from litgpt.model import model_class
 from litgpt.utils import extend_checkpoint_dir
 
 __all__ = ["setup"]
@@ -221,13 +222,15 @@ def setup(
 
 
 def load_model(checkpoint_dir: Path, device: torch.device) -> Delphi:
-    """The Delphi model in `checkpoint_dir`, in eval mode on `device`."""
+    """The Delphi model in `checkpoint_dir`, or one of its subclasses, in eval mode on `device`."""
     config = Config.from_file(checkpoint_dir / "model_config.yaml")
-    if config.model_class_name != "Delphi":
+    cls = model_class(config)
+    if not issubclass(cls, Delphi):
         raise ValueError(
-            f"{checkpoint_dir} holds a {config.model_class_name!r} model; trajectory sampling needs a Delphi one"
+            f"{checkpoint_dir} holds a {config.model_class_name!r} model; trajectory sampling needs Delphi "
+            "or a subclass of it"
         )
-    model = Delphi(config)
+    model = cls(config)
     state = torch.load(checkpoint_dir / "lit_model.pth", map_location="cpu", mmap=True, weights_only=False)
     # `litgpt pretrain` saves the whole training state, the weights under "model".
     model.load_state_dict(state.get("model", state))

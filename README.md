@@ -79,6 +79,24 @@ targets and are shuffled in training (`shuffle_statics`). The model's `target_vo
 vocabulary without the static tokens: only those logits count as event rates, in the loss and when
 sampling, so static tokens never add to the total event rate and `litgpt generate` never samples them.
 
+Events that have to be predicted can still be regular in time. Delphi's model gives each event
+type one constant rate until the next event, so it cannot express "about a year after the last
+one", let alone "on January 1st". `PiecewiseHazardDelphi` can (see
+`docs/waiting_time_losses.md`). It reads the same data as Delphi through the same network, but
+replaces Delphi's time-to-event model, so it is a model of its own rather than a Delphi option:
+
+```bash
+litgpt pretrain --config config_hub/pretrain/delphi-2m-piecewise.yaml
+```
+
+Its `hazard_bins` make each rate piecewise constant over the days since the last event, in bins
+that start on day 1 and on each day listed. With a positive `calendar_hazard_scale`, as in that
+config, each event type's rate is also multiplied by a learned day-of-year profile, which needs each person's
+birthdate to place ages on the calendar: the batches carry it, and `litgpt generate` passes it on.
+The likelihood is that of the day an event falls on, and `litgpt generate` samples whole days from
+it. `Delphi` refuses both options, so a checkpoint's `model_class_name` always says which
+time-to-event model it was trained under.
+
 A sequence longer than the context (`max_seq_length` events, less the static tokens) is cut into
 windows, each a training item of its own (`data.init_args.select: tile`, the default). Consecutive
 windows share one event, which is the last target of one window and the first input of the next.
@@ -168,14 +186,16 @@ litgpt/life_events/
   delphi/                # everything specific to Delphi
     data.py              # DelphiLifeEvents: <no_event> insertion, windowing, shift, tie-mask collate
     model.py             # Delphi(GPT): age encoding + token dropout, optional calendar encoding + time RoPE
+                         # PiecewiseHazardDelphi(Delphi): piecewise-constant hazards instead
     mask.py              # build_tie_mask, last_visible_index
-    loss.py              # competing-risks likelihood (loss_ce + loss_dt)
+    loss.py              # competing-risks likelihoods (loss_ce + loss_dt)
+    hazard.py            # piecewise-constant hazards, the calendar term and their sampler
     generate.py          # generate_trajectories
 ```
 
 `litgpt/generate.py` wires `generate_trajectories` into the `litgpt generate` command.
 
-Training: `litgpt pretrain delphi-2m --data DelphiLifeEvents --data.event_paths '[...]' --data.person_path ...`. The `delphi-2m` config sets `model_class_name: Delphi`, which is how `litgpt.pretrain` picks the model class and its loss. Note that `--model_config.*` replaces the named config entirely, so when using it also pass `--model_config.model_class_name Delphi`. `pretrain` refuses to pair `DelphiLifeEvents` with any other model class.
+Training: `litgpt pretrain delphi-2m --data DelphiLifeEvents --data.event_paths '[...]' --data.person_path ...`. The `delphi-2m` config sets `model_class_name: Delphi`, which is how `litgpt.pretrain` picks the model class and its loss; `delphi-2m-piecewise` sets `PiecewiseHazardDelphi`. Note that `--model_config.*` replaces the named config entirely, so when using it also pass `--model_config.model_class_name Delphi` (or `PiecewiseHazardDelphi`). `pretrain` refuses to pair `DelphiLifeEvents` with a model class other than `Delphi` or a subclass of it.
 
 ### Adding an architecture
 

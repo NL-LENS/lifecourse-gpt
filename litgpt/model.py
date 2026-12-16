@@ -374,25 +374,26 @@ class GPT(nn.Module):
 _MODEL_CLASSES = {
     "GPT": "litgpt.model.GPT",
     "Delphi": "litgpt.life_events.delphi.model.Delphi",
+    "PiecewiseHazardDelphi": "litgpt.life_events.delphi.model.PiecewiseHazardDelphi",
 }
 """Short names accepted by `Config.model_class_name`. Anything else is read as a dotted
 import path, so an architecture outside this package needs no registration."""
 
 
-def model_class(config: Config) -> type[GPT]:
-    """The `GPT` subclass `config.model_class_name` names.
+def model_class(config: Config | str) -> type[GPT]:
+    """The `GPT` subclass `config.model_class_name` names, or `config` itself if it is a name.
 
     Imported lazily: the subclasses import this module, so resolving them eagerly here
     would be circular.
     """
     import importlib
 
-    path = _MODEL_CLASSES.get(config.model_class_name, config.model_class_name)
+    name = config if isinstance(config, str) else config.model_class_name
+    path = _MODEL_CLASSES.get(name, name)
     module_name, _, class_name = path.rpartition(".")
     if not module_name:
         raise ValueError(
-            f"Unknown model_class_name {config.model_class_name!r}, expected one of "
-            f"{list(_MODEL_CLASSES)} or a dotted import path"
+            f"Unknown model_class_name {name!r}, expected one of {list(_MODEL_CLASSES)} or a dotted import path"
         )
     cls = getattr(importlib.import_module(module_name), class_name)
     if not (isinstance(cls, type) and issubclass(cls, GPT)):

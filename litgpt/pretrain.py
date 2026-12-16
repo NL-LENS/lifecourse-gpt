@@ -123,16 +123,26 @@ def setup(
     data = DelphiLifeEvents() if data is None else data
 
     config = Config.from_name(model_name) if model_config is None else model_config
-    # A data module whose batches only one architecture can read says so. Checked up
-    # front because the mismatch is otherwise silent: `--model_config.*` replaces the
-    # named config wholesale, `model_class_name` included, and a plain GPT will happily
-    # fit cross entropy to a batch laid out for a different likelihood.
+    # A data module whose batches only one architecture and its subclasses can read says
+    # so. Checked up front because the mismatch is otherwise silent: `--model_config.*`
+    # replaces the named config wholesale, `model_class_name` included, and a plain GPT
+    # will happily fit cross entropy to a batch laid out for a different likelihood.
     expected_class = getattr(data, "model_class_name", None)
-    if expected_class is not None and config.model_class_name != expected_class:
+    if expected_class is not None and not issubclass(model_class(config), model_class(expected_class)):
         raise ValueError(
-            f"{type(data).__name__} produces batches for model_class_name={expected_class!r}, but the model "
+            f"{type(data).__name__} produces batches for model_class_name={expected_class!r} or a subclass of it, "
+            f"but the model "
             f"config has {config.model_class_name!r}. `--model_config` replaces the config named by "
             f"`model_name` entirely, so set `--model_config.model_class_name {expected_class}` as well."
+        )
+    # Tying shares row i of the head with token i's embedding. With hazard bins the head's
+    # rows are bins and event types instead, which line up with the tokens only for a single
+    # bin over a vocabulary without static tokens. The vocabulary is only known once the data
+    # is prepared, so every hazard_bins config is refused here, rather than after that.
+    if train.tie_embeddings and config.hazard_bins is not None:
+        raise ValueError(
+            "tie_embeddings needs a head with one row per token, but with hazard_bins the head has one row "
+            "per bin and event type. Set `--train.tie_embeddings false`."
         )
     precision = precision or get_default_supported_precision(training=True)
     devices = parse_devices(devices)

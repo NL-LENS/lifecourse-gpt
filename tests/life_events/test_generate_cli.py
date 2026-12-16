@@ -11,7 +11,7 @@ import yaml
 from litgpt.config import Config
 from litgpt.generate import setup as generate
 from litgpt.life_events.delphi.data import DAYS_PER_YEAR, NO_EVENT_TOKEN, DelphiLifeEvents
-from litgpt.life_events.delphi.model import Delphi
+from litgpt.model import model_class
 from litgpt.utils import save_config
 
 from . import helpers
@@ -21,7 +21,7 @@ from .helpers import BIRTHDATES, prepared, write_parquet, write_persons
 def _checkpoint(tmp_path, dataset, config_kwargs=None, **data_kwargs):
     """What `litgpt pretrain` leaves behind, around an untrained model."""
     data = prepared(tmp_path, dataset, cls=DelphiLifeEvents, **data_kwargs)
-    config = Config(
+    config_kwargs = dict(
         name="tiny-delphi",
         model_class_name="Delphi",
         block_size=16,
@@ -30,11 +30,12 @@ def _checkpoint(tmp_path, dataset, config_kwargs=None, **data_kwargs):
         n_layer=1,
         n_head=2,
         n_embd=8,
+        rotary_percentage=0.0,
         target_vocab_size=data.target_vocab_size,
-        **{"rotary_percentage": 0.0, **(config_kwargs or {})},
-    )
+    ) | (config_kwargs or {})
+    config = Config(**config_kwargs)
     torch.manual_seed(0)
-    model = Delphi(config)
+    model = model_class(config)(config)
     model.apply(model._init_weights)
 
     checkpoint_dir = tmp_path / "checkpoint"

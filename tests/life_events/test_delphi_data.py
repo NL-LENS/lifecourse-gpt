@@ -47,7 +47,7 @@ def test_batch_contract(tmp_path, dataset):
     assert batch["pad_mask"].shape == (b, t) and batch["pad_mask"].dtype == torch.bool
     assert batch["attn_mask"].shape == (b, 1, t, t) and batch["attn_mask"].dtype == torch.bool
 
-    # `chunked_cross_entropy_exp_waiting_time` gathers the waiting time at the last
+    # `chunked_constant_hazard_nll` gathers the waiting time at the last
     # *visible* key, which only measures the right interval because labels and ages are
     # an exact one-step shift of the inputs. Do not "optimize" this away.
     real = batch["pad_mask"][:, :-1] & batch["pad_mask"][:, 1:]
@@ -193,10 +193,14 @@ def test_samples_carry_the_birthdate(tmp_path, dataset):
     """In days since 1970-01-01, which is what `calendar_encoding` adds the ages to."""
     data = prepared(tmp_path, dataset)
     store = data.train_dataset.store
+    # Tiled, a person can give several samples; here one does, so later windows are covered too.
+    assert len(data.train_dataset) > len(data.train_dataset.indices)
     for dataset_ in (data.train_dataset, data.val_dataset):
-        for k, person in enumerate(dataset_.indices):
+        for idx in range(len(dataset_)):
+            # The person a sample comes from, as `__getitem__` finds it.
+            person = dataset_.indices[np.searchsorted(dataset_._first_item, idx, side="right") - 1]
             expected = np.datetime64(helpers.BIRTHDATES[store.ids[person]], "D").astype(np.int64)
-            assert dataset_[k]["birthdate"].item() == expected
+            assert dataset_[idx]["birthdate"].item() == expected
 
 
 @pytest.mark.parametrize(
@@ -254,6 +258,16 @@ def test_pretrain_refuses_a_model_that_cannot_read_the_batches(tmp_path, dataset
     data = make_module(tmp_path, dataset)
     with pytest.raises(ValueError, match="model_class_name='Delphi'"):
         setup("delphi-2m", model_config=Config(n_layer=1, n_head=1, n_embd=4), data=data, out_dir=tmp_path / "out")
+
+
+def test_pretrain_accepts_a_subclass_of_the_model_the_batches_are_for(tmp_path, dataset):
+    """`PiecewiseHazardDelphi` reads the batches `DelphiLifeEvents` lays out for `Delphi`."""
+    from litgpt.config import Config
+    from litgpt.pretrain import setup
+
+    data = make_module(tmp_path, dataset)
+    config = Config.from_name("delphi-2m-piecewise", n_layer=1, n_head=1, n_embd=4)
+    setup("delphi-2m-piecewise", model_config=config, data=data, out_dir=tmp_path / "out", prepare_data_only=True)
 
 
 def test_delphi_only_accepts_age(tmp_path, dataset):
