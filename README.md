@@ -90,8 +90,8 @@ litgpt pretrain --config config_hub/pretrain/delphi-2m-piecewise.yaml
 ```
 
 Its `hazard_bins` make each rate piecewise constant over the days since the last event, in bins
-that start on day 1 and on each day listed. With `calendar_hazard`, on in that config, each event
-type's rate is also multiplied by a learned day-of-year profile, which needs each person's
+that start on day 1 and on each day listed. With a positive `calendar_hazard_scale`, as in that
+config, each event type's rate is also multiplied by a learned day-of-year profile, which needs each person's
 birthdate to place ages on the calendar: the batches carry it, and `litgpt generate` passes it on.
 The likelihood is that of the day an event falls on, and `litgpt generate` samples whole days from
 it. `Delphi` refuses both options, so a checkpoint's `model_class_name` always says which

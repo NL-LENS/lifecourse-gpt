@@ -177,18 +177,19 @@ class Config:
     # `[8, 31]` gives days 1-7, 8-30 and 31 onwards; `[]` a single bin. See
     # `litgpt.life_events.delphi.loss.chunked_piecewise_hazard_nll`.
     hazard_bins: list[int] | None = None
-    # `PiecewiseHazardDelphi` only: multiply each event type's hazard by a learned day-of-year
-    # profile, shared by all persons, so that events can follow the calendar: a record every
-    # January 1st, say. See `litgpt.life_events.delphi.hazard.CalendarHazard`.
-    calendar_hazard: bool = False
-    # Factor between the calendar profile's parameters and the log profile: in effect a
-    # learning rate multiplier for that table alone. Adam-type optimizers move each parameter
+    # `PiecewiseHazardDelphi` only: a positive value multiplies each event type's hazard by a
+    # learned day-of-year profile, shared by all persons, so that events can follow the
+    # calendar: a record every January 1st, say. `0` gives no calendar term, which is what a
+    # zero factor would make of the profile anyway: flat. See
+    # `litgpt.life_events.delphi.hazard.CalendarHazard`.
+    # The value is the factor between the profile's parameters and the log profile: in effect
+    # a learning rate multiplier for that table alone. Adam-type optimizers move each parameter
     # by about the learning rate per step, and the head's log hazards, sums over `n_embd`
-    # weights, move about a hundred times faster than a single table entry. That holds only
-    # for such optimizers: with SGD the step grows by the square of this factor. It is part of
-    # the model, so changing it for a trained checkpoint changes the profile. See
-    # `litgpt.life_events.delphi.hazard.CALENDAR_SCALE`.
-    calendar_hazard_scale: float = 100.0
+    # weights, move about a hundred times faster than a single table entry, so 100 suits them
+    # (`litgpt.life_events.delphi.hazard.CALENDAR_SCALE`). With SGD the step grows by the
+    # square of this factor instead. It is part of the model, so changing it for a trained
+    # checkpoint changes the profile.
+    calendar_hazard_scale: float = 0.0
 
     def __post_init__(self):
         if self.head_size is None:
@@ -375,7 +376,7 @@ configs = [
         name="delphi-2m-piecewise",
         model_class_name="PiecewiseHazardDelphi",
         hazard_bins=[8, 15, 31, 61, 92, 183, 274, 366, 731, 1096, 1827, 3653],
-        calendar_hazard=True,
+        calendar_hazard_scale=100.0,
     ),
 ]
 

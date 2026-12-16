@@ -189,7 +189,7 @@ class HazardOutput(NamedTuple):
     bin-major: entry `b * target_vocab_size + k` is type `k` in bin `b`. A list of chunks
     with `lm_head_chunk_size > 0`."""
     log_calendar: torch.Tensor | None
-    """The calendar profiles, shape `(target_vocab_size, 366)`, or `None` without `config.calendar_hazard`."""
+    """The calendar profiles, shape `(target_vocab_size, 366)`, or `None` with `config.calendar_hazard_scale` 0."""
 
 
 class Delphi(GPT):
@@ -234,10 +234,10 @@ class Delphi(GPT):
     @staticmethod
     def _check_time_model(config: Config) -> None:
         """Rejects the options of a time-to-event model other than this class's."""
-        if config.hazard_bins is not None or config.calendar_hazard:
+        if config.hazard_bins is not None or config.calendar_hazard_scale != 0:
             raise ValueError(
-                "hazard_bins and calendar_hazard select piecewise-constant hazards, which Delphi does not have; "
-                "set model_class_name to PiecewiseHazardDelphi"
+                "hazard_bins and calendar_hazard_scale select piecewise-constant hazards, which Delphi does not "
+                "have; set model_class_name to PiecewiseHazardDelphi"
             )
 
     def embed(
@@ -344,9 +344,9 @@ class PiecewiseHazardDelphi(Delphi):
 
     Select it with `model_class_name="PiecewiseHazardDelphi"`, as `delphi-2m-piecewise` does.
     It reads the same batches as `Delphi`; only the time-to-event model differs. The head
-    gives one log hazard per possible event type and bin of `config.hazard_bins`, and with
-    `config.calendar_hazard` each type's hazard is also multiplied by a learned day-of-year
-    profile. The likelihood is that of the day an event falls on, so even a single bin is
+    gives one log hazard per possible event type and bin of `config.hazard_bins`, and with a
+    positive `config.calendar_hazard_scale` each type's hazard is also multiplied by a learned
+    day-of-year profile. The likelihood is that of the day an event falls on, so even a single bin is
     not Delphi's model, whose waiting times are continuous. `forward` returns a
     `HazardOutput`. See `litgpt.life_events.delphi.hazard`.
     """
@@ -358,7 +358,7 @@ class PiecewiseHazardDelphi(Delphi):
         self.lm_head = nn.Linear(config.n_embd, n_bins * config.target_vocab_size, bias=config.lm_head_bias)
         self.calendar = (
             CalendarHazard(config.target_vocab_size, scale=config.calendar_hazard_scale)
-            if config.calendar_hazard
+            if config.calendar_hazard_scale > 0
             else None
         )
 
@@ -376,6 +376,11 @@ class PiecewiseHazardDelphi(Delphi):
             raise ValueError(
                 "t_min caps the exponential waiting time's rate and has no meaning with hazard_bins, whose "
                 "likelihood is over whole days; set it to 0"
+            )
+        if not 0 <= config.calendar_hazard_scale < math.inf:
+            raise ValueError(
+                "calendar_hazard_scale must be finite and positive, or 0 for no calendar term, got "
+                f"{config.calendar_hazard_scale}"
             )
 
     def forward(self, idx: torch.Tensor, *args, **kwargs) -> HazardOutput:

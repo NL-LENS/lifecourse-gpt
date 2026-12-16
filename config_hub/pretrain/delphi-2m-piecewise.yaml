@@ -43,10 +43,9 @@ model_config:
   # day 1 and one on each day listed, the last open-ended. [] gives a single bin.
   hazard_bins: [8, 15, 31, 61, 92, 183, 274, 366, 731, 1096, 1827, 3653]
   # Multiply each event type's hazard by a learned day-of-year profile, so that events can
-  # fall on calendar dates.
-  calendar_hazard: true
-  # Learning rate multiplier for that profile alone, so that it keeps up with the head under
-  # AdamW. With SGD the step grows by its square instead; 1 turns the multiplier off.
+  # fall on calendar dates; 0 turns the profile off. The value is a learning rate multiplier
+  # for that profile alone, so that it keeps up with the head under AdamW. With SGD the step
+  # grows by its square instead; 1 leaves the learning rate as it is.
   calendar_hazard_scale: 100.0
 
 out_dir: out/pretrain/delphi-2m-piecewise

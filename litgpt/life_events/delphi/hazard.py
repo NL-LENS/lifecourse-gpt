@@ -5,9 +5,10 @@
 
 Delphi's head gives one constant rate per event type until the next token. The head of
 `PiecewiseHazardDelphi` gives one per type and per bin of days elapsed since the last
-token instead, with the bins of `config.hazard_bins`, and with `config.calendar_hazard`
-each is multiplied by a learned day-of-year profile of its type. On elapsed day `i >= 1` after a token on calendar day
-`t0`, type `k` then has the hazard
+token instead, with the bins of `config.hazard_bins`, and with a positive
+`config.calendar_hazard_scale` each is multiplied by a learned day-of-year profile of its
+type. On elapsed day `i >= 1` after a token on calendar day `t0`, type `k` then has the
+hazard
 
     log h_{k,i} = a_{b(i),k} + s_k(slot(t0 + i)),
 
@@ -53,7 +54,8 @@ size of its gradient. A table entry would then need ten thousand steps at a lear
 6e-4 to reach the peak of a date that is certain, `log(366)` and more, while the head's log
 hazards, sums over `n_embd` weights, move about a hundred times faster. Scaling the table up
 is a learning rate multiplier for it alone, which the optimizer setup need not know about.
-The default of `Config.calendar_hazard_scale`.
+The value of `Config.calendar_hazard_scale` that `delphi-2m-piecewise` uses, whose default
+of 0 gives no calendar term.
 """
 
 _OPEN_END = 2**40

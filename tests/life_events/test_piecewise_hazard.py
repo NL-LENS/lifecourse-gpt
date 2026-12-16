@@ -366,13 +366,13 @@ def test_head_and_calendar_follow_the_config():
     model = PiecewiseHazardDelphi(_config())
     assert model.lm_head.out_features == 3 * 6 and model.calendar is None
     assert "calendar.weight" not in model.state_dict()
-    model = PiecewiseHazardDelphi(_config(hazard_bins=[], calendar_hazard=True, target_vocab_size=4))
+    model = PiecewiseHazardDelphi(_config(hazard_bins=[], calendar_hazard_scale=CALENDAR_SCALE, target_vocab_size=4))
     assert model.lm_head.out_features == 4 and model.calendar.weight.shape == (4, 366)
     out = model(torch.tensor([[2, 3]]), age=torch.tensor([[0, 10]]))
     assert isinstance(out, HazardOutput)
     assert out.log_hazard.shape == (1, 2, 4) and out.log_calendar.shape == (4, 366)
-    assert model.calendar.scale == Config().calendar_hazard_scale == CALENDAR_SCALE
-    model = PiecewiseHazardDelphi(_config(calendar_hazard=True, calendar_hazard_scale=10.0))
+    assert model.calendar.scale == CALENDAR_SCALE and Config().calendar_hazard_scale == 0
+    model = PiecewiseHazardDelphi(_config(calendar_hazard_scale=10.0))
     assert model.calendar.scale == 10.0
     # Delphi itself keeps its vocabulary-sized head and plain logits.
     delphi = Delphi(_config(model_class_name="Delphi", hazard_bins=None))
@@ -391,12 +391,13 @@ def test_the_classes_are_selected_by_name():
     "kwargs, match",
     [
         (dict(hazard_bins=None), "needs hazard_bins"),
-        (dict(hazard_bins=None, calendar_hazard=True), "needs hazard_bins"),
+        (dict(hazard_bins=None, calendar_hazard_scale=CALENDAR_SCALE), "needs hazard_bins"),
         (dict(hazard_bins=[10, 10]), "strictly increasing"),
         (dict(hazard_bins=[1, 10]), "strictly increasing"),
         (dict(t_min=1.0), "t_min"),
-        (dict(calendar_hazard=True, calendar_hazard_scale=0.0), "calendar_hazard_scale"),
-        (dict(calendar_hazard=True, calendar_hazard_scale=float("inf")), "calendar_hazard_scale"),
+        (dict(calendar_hazard_scale=-1.0), "calendar_hazard_scale"),
+        (dict(calendar_hazard_scale=float("inf")), "calendar_hazard_scale"),
+        (dict(calendar_hazard_scale=float("nan")), "calendar_hazard_scale"),
     ],
 )
 def test_bad_hazard_configs_are_rejected(kwargs, match):
@@ -405,7 +406,8 @@ def test_bad_hazard_configs_are_rejected(kwargs, match):
 
 
 @pytest.mark.parametrize(
-    "kwargs", [dict(hazard_bins=[]), dict(hazard_bins=[8, 31]), dict(hazard_bins=None, calendar_hazard=True)]
+    "kwargs",
+    [dict(hazard_bins=[]), dict(hazard_bins=[8, 31]), dict(hazard_bins=None, calendar_hazard_scale=CALENDAR_SCALE)],
 )
 def test_delphi_rejects_the_piecewise_options(kwargs):
     """A checkpoint labelled Delphi is always trained under Delphi's exponential waiting time."""
@@ -413,9 +415,9 @@ def test_delphi_rejects_the_piecewise_options(kwargs):
         Delphi(_config(model_class_name="Delphi", **kwargs))
 
 
-@pytest.mark.parametrize("calendar_hazard", [False, True])
-def test_forward_loss_and_flop_measurement(calendar_hazard):
-    config = _config(calendar_hazard=calendar_hazard)
+@pytest.mark.parametrize("calendar_hazard_scale", [0.0, CALENDAR_SCALE])
+def test_forward_loss_and_flop_measurement(calendar_hazard_scale):
+    config = _config(calendar_hazard_scale=calendar_hazard_scale)
     torch.manual_seed(0)
     model = PiecewiseHazardDelphi(config)
     example = PiecewiseHazardDelphi.example_batch(2, 8, config)
@@ -423,7 +425,7 @@ def test_forward_loss_and_flop_measurement(calendar_hazard):
     losses = forward_loss(model, example)
     assert set(losses) == {"loss", "loss_ce", "loss_dt"} and torch.isfinite(losses["loss"])
     losses["loss"].backward()
-    if calendar_hazard:
+    if calendar_hazard_scale:
         assert model.calendar.weight.grad is not None
 
     arch = model_class(config)
@@ -440,7 +442,7 @@ def test_training_batches_reach_the_calendar(tmp_path, dataset):
         vocab_size=data.vocab_size,
         padded_vocab_size=data.vocab_size,
         target_vocab_size=data.target_vocab_size,
-        calendar_hazard=True,
+        calendar_hazard_scale=CALENDAR_SCALE,
     )
     torch.manual_seed(0)
     model = PiecewiseHazardDelphi(config)
@@ -456,7 +458,7 @@ def test_training_batches_reach_the_calendar(tmp_path, dataset):
 
 def test_kv_cache_matches_full_forward():
     torch.manual_seed(0)
-    model = PiecewiseHazardDelphi(_config(calendar_hazard=True)).eval()
+    model = PiecewiseHazardDelphi(_config(calendar_hazard_scale=CALENDAR_SCALE)).eval()
     model.apply(model._init_weights)
     idx = torch.randint(1, 6, (2, 10))
     age = torch.randint(0, 30_000, (2, 10)).sort(dim=1).values
@@ -492,7 +494,9 @@ def test_generated_events_fall_on_the_calendar_date():
     # Only type 2 occurs, and only on January 1st, where it is nearly certain.
     weights = torch.zeros(6, 366)
     weights[2, 0] = 40.0 / CALENDAR_SCALE
-    model = _fixed_model([[-50.0, -50.0, 0.0, -50.0, -50.0, -50.0]], weights, hazard_bins=[], calendar_hazard=True)
+    model = _fixed_model(
+        [[-50.0, -50.0, 0.0, -50.0, -50.0, -50.0]], weights, hazard_bins=[], calendar_hazard_scale=CALENDAR_SCALE
+    )
     birthdate = torch.tensor([_day("1990-06-15"), _day("1983-02-28")])
     idx, age = torch.tensor([[2, 3], [3, PAD_ID]]), torch.tensor([[0, 7000], [0, 0]])
     with pytest.raises(ValueError, match="birthdate"):
@@ -578,7 +582,9 @@ def test_generate_cli_with_calendar_hazard(tmp_path, dataset):
 
     from .test_generate_cli import _checkpoint
 
-    config_kwargs = dict(model_class_name="PiecewiseHazardDelphi", hazard_bins=[30, 365], calendar_hazard=True)
+    config_kwargs = dict(
+        model_class_name="PiecewiseHazardDelphi", hazard_bins=[30, 365], calendar_hazard_scale=CALENDAR_SCALE
+    )
     checkpoint_dir, _ = _checkpoint(tmp_path, dataset, config_kwargs=config_kwargs)
     out_path = tmp_path / "trajectories.parquet"
     generate(checkpoint_dir, out_path=out_path, split="all", num_samples=2, max_new_tokens=4, max_age=100)

@@ -56,7 +56,7 @@ def generate_trajectories(
     express (the cap applies to the total rate, not to any individual one).
 
     A `PiecewiseHazardDelphi` has hazards that change with the days since the last event,
-    and with `config.calendar_hazard` with the date as well. Its next event falls on
+    and with a positive `config.calendar_hazard_scale` with the date as well. Its next event falls on
     the first day whose cumulative hazard reaches an `Exponential(1)` draw, and its type is
     drawn in proportion to the hazards on that day; see `hazard.sample_piecewise`. Waits are
     whole days then, and `t_min` does not apply.
@@ -85,7 +85,7 @@ def generate_trajectories(
             trained on (days). Values at padded positions are ignored.
         max_new_tokens: Maximum number of events to append per trajectory.
         birthdate: Each row's birthdate in days since 1970-01-01, shape `(B,)`. Required
-            by a model with `calendar_encoding` or `calendar_hazard`, which date prompt and
+            by a model with `calendar_encoding` or a calendar term, which date prompt and
             sampled events alike at `birthdate + age`; ignored otherwise.
         max_age: Stop a trajectory once its age passes this.
         termination_tokens: Event ids that end a trajectory, typically death. A
@@ -138,8 +138,8 @@ def generate_trajectories(
     repeatable = torch.tensor(
         [i for i in repeatable_tokens or () if i < target_vocab_size], dtype=torch.int64, device=idx.device
     )
-    if model.config.calendar_hazard and birthdate is None:
-        raise ValueError("A model with calendar_hazard needs each row's birthdate to place ages on the calendar")
+    if model.config.calendar_hazard_scale > 0 and birthdate is None:
+        raise ValueError("A model with a calendar term needs each row's birthdate to place ages on the calendar")
 
     was_training = model.training
     model.eval()

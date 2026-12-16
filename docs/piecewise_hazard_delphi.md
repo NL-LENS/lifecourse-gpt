@@ -20,7 +20,7 @@ This page describes how the model is built, trained and sampled.
 | `forward` returns | Logits | `HazardOutput(log_hazard, log_calendar)` |
 | Loss | `chunked_constant_hazard_nll` | `chunked_piecewise_hazard_nll` |
 | Sampling | Type from the softmax, wait from Exponential(total rate) | Day by inverting the cumulative hazard, then the type in proportion to that day's hazards |
-| Config | `model_class_name: Delphi` | `model_class_name: PiecewiseHazardDelphi`, `hazard_bins`, `calendar_hazard` |
+| Config | `model_class_name: Delphi` | `model_class_name: PiecewiseHazardDelphi`, `hazard_bins`, `calendar_hazard_scale` |
 
 ```mermaid
 flowchart LR
@@ -46,7 +46,7 @@ where:
 - $a_{k,b}$ is the head's output for type $k$ and bin $b$ at the token. Like Delphi's rates,
   it depends on the whole history the token can see.
 - $b(i)$ is the bin that holds day $i$.
-- $s_k$ is type $k$'s calendar profile, and is $0$ without `calendar_hazard`.
+- $s_k$ is type $k$'s calendar profile, and is $0$ with `calendar_hazard_scale: 0`.
 
 Hazards are constant within a day, because the data's dates resolve nothing finer. The event
 types are the first $K$ = `target_vocab_size` vocabulary entries. Static tokens and vocabulary
@@ -79,7 +79,7 @@ the static tokens.
 
 ### Calendar term
 
-With `calendar_hazard: true`, `CalendarHazard` (`hazard.py`) adds a learned table $s$ of shape
+With a positive `calendar_hazard_scale`, `CalendarHazard` (`hazard.py`) adds a learned table $s$ of shape
 `(K, 366)`, one entry per event type and day-of-year slot.
 
 - **Slots** count the days of a leap year: January 1st is 0, February 29th is 59, March 1st is
@@ -90,20 +90,21 @@ With `calendar_hazard: true`, `CalendarHazard` (`hazard.py`) adds a learned tabl
 - **Normalized:** $\operatorname{mean}_{\text{slots}}(e^{s_k}) = 1$. Without this, a constant
   could move freely between $a$ and $s$. With it, $e^{a_{k,b}}$ stays the average hazard per day
   in bin $b$.
-- **Scaled** by `calendar_hazard_scale`, 100 by default (`CALENDAR_SCALE`): the profile is
-  `calendar_hazard_scale * weight`, normalized. AdamW moves each parameter by about the learning
-  rate per step, so an unscaled table would need thousands of steps to build the peak of a
+- **Scaled** by `calendar_hazard_scale`, 100 in `delphi-2m-piecewise` (`CALENDAR_SCALE`): the
+  profile is `calendar_hazard_scale * weight`, normalized. AdamW moves each parameter by about the
+  learning rate per step, so an unscaled table would need thousands of steps to build the peak of a
   certain date. The factor amounts to a larger learning rate for this table alone. It assumes
   an Adam-type optimizer: with SGD the gradient grows by the same factor, so the step grows by
-  its square, and `1` turns the multiplier off. The factor is part of the model, so changing it
-  for a trained checkpoint changes its profiles.
+  its square, and `1` leaves the learning rate unchanged. The factor is part of the model, so changing it
+  for a trained checkpoint changes its profiles. A factor of `0` would leave the profile flat
+  whatever its weights, so `0`, the default, means no calendar term and no table at all.
 - **Starts flat:** the weights are initialized to zero, so a fresh model's hazards are its
   head's alone.
 - **Shared by all persons.** The head sets each person's level of hazard and the profile sets
   how that hazard is spread over the year: a proportional-hazards model with a seasonal
   covariate. The profile depends on the slot only, so it is the same in every year.
 
-`calendar_hazard` and `calendar_encoding` are independent of each other. The encoding is an
+`calendar_hazard_scale` and `calendar_encoding` are independent of each other. The encoding is an
 input feature: it tells the network the date of each *past* event. The calendar term puts
 hazard on dates during the *coming* wait, which is what makes an event on a fixed date
 possible. `delphi-2m-piecewise` uses only the calendar term.
@@ -114,8 +115,8 @@ possible. `delphi-2m-piecewise` uses only the calendar term.
 
 - `log_hazard` has shape `(B, T, n_bins * K)`. It is a list of chunks with
   `lm_head_chunk_size > 0`.
-- `log_calendar` is the normalized profile $s$, shape `(K, 366)`, or `None` without
-  `calendar_hazard`.
+- `log_calendar` is the normalized profile $s$, shape `(K, 366)`, or `None` with
+  `calendar_hazard_scale: 0`.
 
 The profile leaves the model through `forward` instead of being read off the module by the loss.
 Under FSDP, parameters are only whole during the forward pass.
@@ -182,7 +183,7 @@ exactly.
 - **`max_wait`** (default 80 × 365.25 days, rounded down to whole days) caps a wait. If $H$ has
   not reached $E$ by then, the event falls on day `max_wait`.
 - **Birthdates:** each wait starts on the calendar day of the last event, birthdate plus age.
-  With `calendar_hazard`, `generate_trajectories` raises an error without `birthdate`.
+  With a calendar term, `generate_trajectories` raises an error without `birthdate`.
   `litgpt generate` passes it from the cache.
 - **`ignore_tokens` and `no_repeat`** block a type in every bin.
 - **`t_min`** does not apply.
@@ -198,7 +199,6 @@ model:
 model_config:
   model_class_name: PiecewiseHazardDelphi
   hazard_bins: [8, 15, 31, 61, 92, 183, 274, 366, 731, 1096, 1827, 3653]
-  calendar_hazard: true
   calendar_hazard_scale: 100.0
   t_min: 0.0
 ```
@@ -212,17 +212,16 @@ litgpt generate out/pretrain/delphi-2m-piecewise/final --cutoff_age 50 --max_new
 |---|---|---|
 | `model_class_name` | | `PiecewiseHazardDelphi` selects this model |
 | `hazard_bins` | `None` | First day of every bin but the first. Required here, and `Delphi` refuses it |
-| `calendar_hazard` | `false` | Adds the learned day-of-year profile. `Delphi` refuses it |
-| `calendar_hazard_scale` | `100.0` | Learning rate multiplier for the profile under Adam-type optimizers; must be positive. Used only with `calendar_hazard` |
+| `calendar_hazard_scale` | `0.0` | A positive value adds the learned day-of-year profile, with this learning rate multiplier for it under Adam-type optimizers; `0` adds none. `Delphi` refuses anything but `0` |
 | `t_min` | `0.0` | Must stay 0: the likelihood is over whole days and needs no floor |
 
 Every other `Delphi` option works unchanged. The model and `litgpt pretrain` refuse the
 following:
 
 - **`PiecewiseHazardDelphi` without valid `hazard_bins`**, with `t_min > 0`, or with
-  `calendar_hazard` and a `calendar_hazard_scale` that is not positive and finite.
-- **`Delphi` with `hazard_bins` or `calendar_hazard`.** A checkpoint's `model_class_name`
-  therefore always says which time-to-event model it was trained under.
+  a `calendar_hazard_scale` that is negative or not finite.
+- **`Delphi` with `hazard_bins` or a nonzero `calendar_hazard_scale`.** A checkpoint's
+  `model_class_name` therefore always says which time-to-event model it was trained under.
 - **`--train.tie_embeddings true`.** Tying shares row $i$ of the head with token $i$'s
   embedding, but this head's rows are pairs of bin and event type.
 
